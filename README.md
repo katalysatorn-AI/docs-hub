@@ -6,9 +6,27 @@ Self-hosted, live-reloading markdown documentation server for multiple projects.
 - Docs live in `./data/<project>/**/*.md`. Edits appear in the browser right away, with no restart.
 - Full usage, including the HTTP API and agent conventions: [`data/docs-hub/README.md`](data/docs-hub/README.md), which you can also read in the UI.
 
+## Image
+
+Every push to `main` that changes `app/` builds and publishes a multi-arch image (amd64, arm64) to
+`ghcr.io/katalysatorn/docs-hub`. The workflow is `.github/workflows/docker.yml`.
+
+| Tag | Points to |
+|---|---|
+| `latest` | Newest build of `main` |
+| `sha-<short>` | One exact commit |
+| `1.2.3`, `1.2` | Release tags `v1.2.3` |
+
 ```bash
-docker compose up -d --build     # start / rebuild after changing app/
-docker compose logs -f           # logs
+docker compose pull && docker compose up -d   # update to the latest published image
+docker compose up -d --build                  # or build locally from app/
+docker compose logs -f                        # logs
+```
+
+Without the compose file:
+
+```bash
+docker run -d -p 3200:3000 -v ./data:/docs -e API_TOKEN=... ghcr.io/katalysatorn/docs-hub:latest
 ```
 
 Options (set in `.env`):

@@ -1,7 +1,9 @@
 services:
   docs:
     build: ./app
-    image: docs-hub:latest
+    # Published by .github/workflows/docker.yml on every change to app/.
+    # `docker compose pull && docker compose up -d` updates; `up -d --build` builds locally instead.
+    image: ghcr.io/katalysatorn/docs-hub:latest
     container_name: docs-hub
     restart: unless-stopped
     # Run as the host user so files written via the API stay editable on the host.
