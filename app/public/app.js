@@ -1,0 +1,314 @@
+const $ = (s, root = document) => root.querySelector(s);
+const main = $('#main'), sidebar = $('#sidebar'), toc = $('#toc'), crumbs = $('#crumbs');
+const searchBox = $('#search'), live = $('#live'), toastEl = $('#toast');
+
+const state = { project: null, tree: null, page: null, notFound: null, closedDirs: new Set() };
+
+// ---------- utils ----------
+const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const label = (name) => (/^(readme|index)\.md$/i.test(name) ? 'Overview' : name.replace(/\.(md|markdown)$/i, ''));
+
+function ago(ms) {
+  if (!ms) return 'never';
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 60) return 'just now';
+  const units = [[60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']];
+  let v = s / 60;
+  for (const [div, name] of units) {
+    if (v < div) { v = Math.floor(v); return `${v} ${name}${v === 1 ? '' : 's'} ago`; }
+    v /= div;
+  }
+}
+
+async function api(url) {
+  const r = await fetch(url);
+  if (!r.ok) {
+    const body = await r.json().catch(() => ({}));
+    throw Object.assign(new Error(body.error || r.statusText), { status: r.status });
+  }
+  return (r.headers.get('content-type') || '').includes('json') ? r.json() : r.text();
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+  toastEl.textContent = msg;
+  toastEl.className = 'show' + (isError ? ' error' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toastEl.className = ''), isError ? 5000 : 1800);
+}
+
+// ---------- routing ----------
+function parseRoute() {
+  if (location.pathname === '/search') {
+    const sp = new URLSearchParams(location.search);
+    return { search: true, q: sp.get('q') || '', project: sp.get('project') || null };
+  }
+  const parts = location.pathname.split('/').filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  if (parts[0] === 'p' && parts[1]) return { project: parts[1], rest: parts.slice(2).join('/') };
+  return { project: null };
+}
+
+function navigate(url, replace = false) {
+  history[replace ? 'replaceState' : 'pushState'](null, '', url);
+  document.body.classList.remove('nav-open');
+  route();
+}
+
+async function route(opts = {}) {
+  const r = parseRoute();
+  if (r.project !== state.project) {
+    state.project = r.project;
+    state.tree = null;
+    if (r.project) await loadTree(); else sidebar.innerHTML = '';
+  }
+  try {
+    if (r.search) return await showSearch(r.q, r.project);
+    if (!r.project) return await showHome();
+    await showPage(r.project + (r.rest ? '/' + r.rest : ''), opts);
+  } catch (e) {
+    main.innerHTML = `<h1>Something went wrong</h1><p>${esc(e.message)}</p>`;
+  }
+}
+
+// ---------- views ----------
+async function showHome() {
+  document.body.classList.add('home');
+  state.page = null; state.notFound = null;
+  toc.innerHTML = ''; crumbs.innerHTML = '';
+  document.title = 'Docs';
+  const projects = await api('/api/projects');
+  if (state.project || parseRoute().project) return; // navigated away meanwhile
+  main.innerHTML = `
+    <h1>Projects</h1>
+    ${projects.length ? `<div class="cards">${projects.map((p) => `
+      <a class="card" href="/p/${enc(p.name)}">
+        <h3>${esc(p.title)}</h3>
+        ${p.title !== p.name ? `<code>${esc(p.name)}</code>` : ''}
+        <p>${esc(p.description)}</p>
+        <small>${p.pages} page${p.pages === 1 ? '' : 's'} · updated ${ago(p.updated)}</small>
+      </a>`).join('')}</div>`
+      : '<p class="empty">No projects yet.</p>'}`;
+}
+
+async function loadTree() {
+  const project = state.project;
+  let tree = [];
+  try { tree = await api('/api/tree?project=' + encodeURIComponent(project)); } catch { /* empty */ }
+  if (project !== state.project) return;
+  state.tree = tree;
+  renderTree();
+}
+
+function renderTree() {
+  const p = state.project;
+  const node = (n) => n.type === 'dir'
+    ? `<details data-path="${esc(n.path)}" ${state.closedDirs.has(n.path) ? '' : 'open'}><summary>${esc(n.name)}</summary>${n.children.map(node).join('')}</details>`
+    : `<a href="/p/${enc(n.path)}" data-path="${esc(n.path)}">${esc(label(n.name))}</a>`;
+  sidebar.innerHTML = `
+    <div class="side-head">
+      <a href="/p/${enc(p)}" class="proj">${esc(p)}</a>
+    </div>
+    <div class="tree">${(state.tree || []).map(node).join('') || '<p class="empty">No pages.</p>'}</div>`;
+  for (const d of sidebar.querySelectorAll('details')) {
+    d.addEventListener('toggle', () => (d.open ? state.closedDirs.delete(d.dataset.path) : state.closedDirs.add(d.dataset.path)));
+  }
+  markActive();
+}
+
+function markActive() {
+  const cur = state.page?.path;
+  for (const a of sidebar.querySelectorAll('a[data-path]')) a.classList.toggle('active', a.dataset.path === cur);
+}
+
+function renderCrumbs(path) {
+  const parts = path.replace(/\/$/, '').split('/');
+  let acc = '';
+  crumbs.innerHTML = parts.map((part, i) => {
+    acc += (i ? '/' : '') + part;
+    const last = i === parts.length - 1;
+    const text = last ? label(part) : part;
+    return last ? `<span>${esc(text)}</span>` : `<a href="/p/${enc(acc)}">${esc(text)}</a>`;
+  }).join('<span class="sep">/</span>');
+}
+
+async function showPage(p, { keepScroll = false } = {}) {
+  document.body.classList.remove('home');
+  const scrollY = window.scrollY;
+  let page;
+  try {
+    page = await api('/api/page?path=' + encodeURIComponent(p));
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    state.page = null; state.notFound = p;
+    toc.innerHTML = ''; renderCrumbs(p); markActive();
+    main.innerHTML = `<h1>Not found</h1><p><code>${esc(p)}</code> doesn't exist (yet).</p>
+`;
+    return;
+  }
+  state.page = page; state.notFound = null;
+  document.title = `${page.title} · ${state.project}`;
+  main.innerHTML = `
+    <div class="page-actions">
+      <span class="meta">Updated ${ago(page.mtime)}</span>
+      <span class="spacer"></span>
+      ${page.generated ? '' : `<a class="btn" href="/api/raw/${enc(page.path)}" target="_blank">Raw</a>`}
+    </div>
+    <article class="md">${page.html}</article>`;
+  const article = $('article', main);
+  fixLinks(article, page.path);
+  buildToc(article);
+  addCopyButtons(article);
+  renderCrumbs(page.path);
+  markActive();
+
+  if (keepScroll) window.scrollTo(0, scrollY);
+  else if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
+  else window.scrollTo(0, 0);
+}
+
+async function showSearch(q, project) {
+  document.body.classList.toggle('home', !project);
+  state.page = null; state.notFound = null;
+  toc.innerHTML = ''; crumbs.innerHTML = '<span>Search</span>';
+  if (searchBox.value !== q && document.activeElement !== searchBox) searchBox.value = q;
+  const results = await api(`/api/search?q=${encodeURIComponent(q)}${project ? '&project=' + encodeURIComponent(project) : ''}`);
+  const re = new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  main.innerHTML = `
+    <h1>Search: “${esc(q)}”</h1>
+    <p class="meta">${results.length} result${results.length === 1 ? '' : 's'}${project
+      ? ` in <b>${esc(project)}</b> · <a href="/search?q=${encodeURIComponent(q)}">search all projects</a>` : ' across all projects'}</p>
+    ${results.map((r) => `
+      <a class="result" href="/p/${enc(r.path)}">
+        <div class="r-title">${esc(r.title)}</div>
+        <div class="r-path">${esc(r.path)}</div>
+        ${r.snippet ? `<div class="r-snip">${esc(r.snippet).replace(re, (m) => `<mark>${m}</mark>`)}</div>` : ''}
+      </a>`).join('')}`;
+}
+
+// ---------- page enhancements ----------
+const ABS_URL = /^([a-z][\w+.-]*:|\/\/)/i;
+
+function fixLinks(root, docPath) {
+  const base = new URL('/p/' + enc(docPath), location.origin);
+  for (const a of root.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href');
+    if (ABS_URL.test(href)) { a.target = '_blank'; a.rel = 'noopener'; continue; }
+    if (href.startsWith('#') || href.startsWith('/')) continue;
+    const u = new URL(href, base);
+    const last = u.pathname.split('/').pop();
+    const isPage = /\.(md|markdown)$/i.test(last) || !last.includes('.');
+    a.setAttribute('href', isPage ? u.pathname + u.hash : '/files/' + u.pathname.slice(3));
+  }
+  for (const img of root.querySelectorAll('img[src]')) {
+    const src = img.getAttribute('src');
+    if (ABS_URL.test(src) || src.startsWith('/') || src.startsWith('data:')) continue;
+    img.src = '/files/' + new URL(src, base).pathname.slice(3);
+  }
+}
+
+function buildToc(article) {
+  const used = new Map();
+  const items = [];
+  for (const h of article.querySelectorAll('h1, h2, h3, h4')) {
+    const text = h.textContent.trim();
+    let slug = text.toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').trim().replace(/\s+/g, '-') || 'section';
+    const n = used.get(slug) || 0;
+    used.set(slug, n + 1);
+    if (n) slug += `-${n}`;
+    h.id = slug;
+    h.insertAdjacentHTML('beforeend', `<a class="anchor" href="#${slug}" aria-hidden="true">#</a>`);
+    if (h.tagName !== 'H1') items.push(`<a href="#${slug}" class="l${h.tagName[1]}">${esc(text)}</a>`);
+  }
+  toc.innerHTML = items.length > 1 ? `<div class="toc-title">On this page</div>${items.join('')}` : '';
+}
+
+function addCopyButtons(article) {
+  for (const pre of article.querySelectorAll('pre')) {
+    const b = document.createElement('button');
+    b.className = 'copy'; b.textContent = 'Copy';
+    b.onclick = async () => {
+      await navigator.clipboard?.writeText(pre.querySelector('code')?.innerText ?? pre.innerText);
+      b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1200);
+    };
+    pre.appendChild(b);
+  }
+}
+
+// ---------- live updates ----------
+let treeTimer, pageTimer, homeTimer;
+
+function onChange(paths) {
+  const r = parseRoute();
+  live.classList.remove('pulse'); void live.offsetWidth; live.classList.add('pulse');
+
+  if (!r.project && !r.search) {
+    clearTimeout(homeTimer);
+    homeTimer = setTimeout(() => route(), 100);
+    return;
+  }
+  const proj = state.project;
+  if (!proj || !paths.some((p) => p === proj || p.startsWith(proj + '/'))) return;
+
+  clearTimeout(treeTimer);
+  treeTimer = setTimeout(loadTree, 100);
+
+  const cur = state.page?.path;
+  const affectsPage = state.notFound || state.page?.generated || (cur && paths.includes(cur))
+    // images or linked files next to the current page
+    || (cur && paths.some((p) => !/\.(md|markdown)$/i.test(p) && p.startsWith(cur.replace(/[^/]*$/, ''))));
+  if (affectsPage) {
+    clearTimeout(pageTimer);
+    pageTimer = setTimeout(async () => {
+      await route({ keepScroll: true });
+      if (state.page) toast('Page updated');
+    }, 100);
+  }
+}
+
+function connect() {
+  const es = new EventSource('/api/events');
+  es.onopen = () => { live.classList.add('on'); live.title = 'Live updates: connected'; };
+  es.onerror = () => { live.classList.remove('on'); live.title = 'Live updates: reconnecting…'; };
+  es.onmessage = (e) => { try { onChange(JSON.parse(e.data).paths || []); } catch { /* ignore */ } };
+}
+
+// ---------- global events ----------
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a');
+  if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.target) return;
+  const href = a.getAttribute('href') || '';
+  if (href.startsWith('#')) {
+    e.preventDefault();
+    document.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView({ behavior: 'smooth' });
+    history.replaceState(null, '', href);
+    return;
+  }
+  const u = new URL(a.href);
+  if (u.origin !== location.origin) return;
+  if (!(u.pathname === '/' || u.pathname.startsWith('/p/') || u.pathname === '/search')) return;
+  e.preventDefault();
+  navigate(u.pathname + u.search + u.hash);
+});
+
+window.addEventListener('popstate', () => route());
+
+let searchTimer;
+searchBox.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    const q = searchBox.value.trim();
+    const onSearch = location.pathname === '/search';
+    if (q.length < 2) { if (onSearch && !q) history.back(); return; }
+    const proj = state.project ? '&project=' + encodeURIComponent(state.project) : '';
+    navigate(`/search?q=${encodeURIComponent(q)}${proj}`, onSearch);
+  }, 250);
+});
+searchBox.addEventListener('keydown', (e) => { if (e.key === 'Escape') { searchBox.value = ''; searchBox.blur(); } });
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) { e.preventDefault(); searchBox.focus(); }
+});
+$('#menu').onclick = () => document.body.classList.toggle('nav-open');
+
+connect();
+route();

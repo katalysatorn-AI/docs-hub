@@ -1,0 +1,94 @@
+---
+title: Docs Hub
+description: How this documentation server works and how humans and agents add or update docs.
+---
+
+# Docs Hub
+
+A live documentation site for all projects. Every top-level folder in the docs
+directory is a **project**, and every `.md` file inside it is a **page**. Changes
+show up in open browsers within a second. You never need to restart the container.
+
+- **Web UI:** http://localhost:3200
+- **Docs folder on the host:** `/opt/stacks/docs/data`
+
+## Layout
+
+```
+/opt/stacks/docs/data/
+├── my-project/
+│   ├── README.md          ← project overview (shown on the home page card)
+│   ├── setup.md
+│   ├── architecture/
+│   │   ├── README.md      ← optional section index
+│   │   └── database.md
+│   └── images/diagram.png
+└── another-project/
+    └── README.md
+```
+
+- `README.md` or `index.md` is the landing page of a project or folder.
+- The first `# Heading` is the page title. You can also set it with frontmatter (`title:`).
+- The project card shows the first paragraph of the README, or `description:` from its frontmatter.
+- Sorting is alphabetical and numbers sort naturally, so you can prefix files with `01-`, `02-` to order them.
+- Files and folders that start with `.` are ignored.
+
+## Writing docs: for Claude / agents
+
+### Option A: write files directly (same machine)
+
+Create or edit markdown files under `/opt/stacks/docs/data/<project>/`.
+That's all you need to do: the server watches the folder and pushes updates to the browser.
+
+```bash
+mkdir -p /opt/stacks/docs/data/my-project
+$EDITOR /opt/stacks/docs/data/my-project/README.md
+```
+
+### Option B: HTTP API (from anywhere on the network)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/projects` | List projects |
+| `GET` | `/api/tree?project=NAME` | Page tree of a project |
+| `GET` | `/api/raw/<project>/<path>.md` | Read raw markdown |
+| `PUT` | `/api/raw/<project>/<path>.md` | Create or replace a file (body = file content; folders auto-created) |
+| `DELETE` | `/api/raw/<project>/<path>.md` | Delete a file (`?recursive=1` for folders) |
+| `GET` | `/api/search?q=TEXT[&project=NAME]` | Full-text search |
+| `GET` | `/api/page?path=<project>/<path>` | Rendered HTML + metadata |
+
+```bash
+# create / update a page
+curl -X PUT -H "Authorization: Bearer $DOCS_HUB_TOKEN" --data-binary @setup.md http://localhost:3200/api/raw/my-project/setup.md
+
+# or inline
+curl -X PUT -H "Authorization: Bearer $DOCS_HUB_TOKEN" http://localhost:3200/api/raw/my-project/notes.md --data-binary $'# Notes\n\nHello.'
+
+# upload an image and reference it as ![diagram](images/diagram.png)
+curl -X PUT -H "Authorization: Bearer $DOCS_HUB_TOKEN" --data-binary @diagram.png http://localhost:3200/api/raw/my-project/images/diagram.png
+```
+
+Writes need the API key: add `-H "Authorization: Bearer $DOCS_HUB_TOKEN"` to every `PUT` or `DELETE`.
+Claude sessions on this machine get `$DOCS_HUB_TOKEN` and `$DOCS_HUB_URL` from `~/.claude/settings.json`.
+The web UI is read-only.
+
+### Conventions
+
+1. Use one project folder per repository or service, with a lowercase-kebab-case name.
+2. Every project has a `README.md` that starts with `# Title` and a one-paragraph summary.
+3. Link between pages with **relative** links: `[setup](setup.md)`, `[db](architecture/database.md)`.
+4. Update existing pages instead of creating near-duplicates. Read the tree first (`ls -R` or `/api/tree`).
+5. Keep images next to the docs, for example in `images/`, and reference them relatively.
+
+## Markdown features
+
+GitHub-flavoured markdown: tables, task lists, fenced code with syntax highlighting,
+autolinks and strikethrough.
+
+- [x] Task lists
+- [ ] Work too
+
+| Feature | Supported |
+|---|---|
+| Tables | ✅ |
+| Live reload | ✅ |

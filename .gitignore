@@ -1,0 +1,9 @@
+# Secrets
+.env
+
+# Dependencies
+node_modules/
+
+# Content is per-machine; only the built-in guide is tracked
+data/*
+!data/docs-hub/

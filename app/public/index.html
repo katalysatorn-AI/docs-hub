@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Docs</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📘</text></svg>">
+  <link rel="stylesheet" href="/static/hljs-light.css" media="(prefers-color-scheme: light)">
+  <link rel="stylesheet" href="/static/hljs-dark.css" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <button id="menu" class="icon" aria-label="Toggle navigation">☰</button>
+    <a href="/" class="brand">Docs</a>
+    <nav id="crumbs" aria-label="Breadcrumb"></nav>
+    <span class="spacer"></span>
+    <input id="search" type="search" placeholder="Search…  /" autocomplete="off">
+    <span id="live" class="live" title="Live updates: disconnected"></span>
+  </header>
+  <div class="layout">
+    <nav id="sidebar" aria-label="Pages"></nav>
+    <main id="main"></main>
+    <aside id="toc" aria-label="On this page"></aside>
+  </div>
+  <div id="toast" role="status"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
