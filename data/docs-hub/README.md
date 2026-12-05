@@ -32,6 +32,8 @@ show up in open browsers within a second. You never need to restart the containe
 - The project card shows the first paragraph of the README, or `description:` from its frontmatter.
 - Sorting is alphabetical and numbers sort naturally, so you can prefix files with `01-`, `02-` to order them.
 - Files and folders that start with `.` are ignored.
+- Only these file types are served or accepted by the API: `.md`, `.markdown`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.ico`, `.pdf`. Other files in the folder stay private.
+- Symlinks are ignored and never followed. Copy files in; don't link them.
 
 ## Writing docs: for Claude / agents
 
@@ -84,6 +86,9 @@ The web UI is read-only.
 
 GitHub-flavoured markdown: tables, task lists, fenced code with syntax highlighting,
 autolinks and strikethrough.
+
+Raw HTML in markdown is sanitized when the page is rendered. Scripts, event handlers,
+`<iframe>`, `<style>`, forms and `style=` attributes are removed.
 
 - [x] Task lists
 - [ ] Work too

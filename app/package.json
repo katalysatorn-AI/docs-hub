@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "marked": "^15.0.12",
     "marked-highlight": "^2.2.1"

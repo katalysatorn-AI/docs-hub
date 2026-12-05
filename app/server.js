@@ -13,7 +13,8 @@ const TOKEN = process.env.API_TOKEN || '';
 const POLL_MS = Number(process.env.POLL_INTERVAL_MS) || 0;
 const MAX_BODY = 10 * 1024 * 1024;
 const PUBLIC = path.join(import.meta.dirname, 'public');
-const HLJS_STYLES = path.join(import.meta.dirname, 'node_modules/highlight.js/styles');
+const MODULES = path.join(import.meta.dirname, 'node_modules');
+const HLJS_STYLES = path.join(MODULES, 'highlight.js/styles');
 const INDEX_NAMES = ['readme.md', 'index.md'];
 
 const marked = new Marked(
@@ -37,9 +38,30 @@ const MIME = {
   '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.pdf': 'application/pdf',
 };
 
+// Only these file types are served from or written to the docs folder.
+const ALLOWED_EXT = new Set(['.md', '.markdown', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf']);
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': [
+    "default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self' data: https:",
+    "connect-src 'self'", "frame-src 'none'", "object-src 'none'", "base-uri 'none'",
+    "form-action 'none'", "frame-ancestors 'none'",
+  ].join('; '),
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+// Real path of the docs root, set at startup (DOCS itself may be a symlink or mount).
+let REAL_DOCS = DOCS;
+
 // ---------- helpers ----------
 const hidden = (name) => name.startsWith('.') || name === 'node_modules';
 const isMd = (n) => /\.(md|markdown)$/i.test(n);
+const allowedFile = (n) => ALLOWED_EXT.has(path.extname(n).toLowerCase());
+const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const statOrNull = (p) => fsp.stat(p).catch(() => null);
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
@@ -52,12 +74,23 @@ function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-/** Resolve a docs-relative path, refusing traversal and hidden segments. */
-function resolveSafe(rel) {
+/**
+ * Resolve a docs-relative path, refusing traversal, hidden segments and symlinks.
+ * Every existing component is lstat'ed: a symlink anywhere on the path is refused,
+ * so nothing outside the docs root can be read or written through a planted link.
+ */
+async function resolveSafe(rel) {
   const parts = String(rel ?? '').replace(/\\/g, '/').split('/').filter(Boolean);
-  if (parts.some((p) => p === '..' || hidden(p))) return null;
-  const abs = path.join(DOCS, ...parts);
-  if (abs !== DOCS && !abs.startsWith(DOCS + path.sep)) return null;
+  if (parts.some((p) => p === '..' || p === '.' || hidden(p) || p.includes('\0'))) return null;
+  const abs = path.join(REAL_DOCS, ...parts);
+  if (abs !== REAL_DOCS && !abs.startsWith(REAL_DOCS + path.sep)) return null;
+  let cur = REAL_DOCS;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    const st = await fsp.lstat(cur).catch(() => null);
+    if (!st) break; // the rest does not exist yet (fine for writes)
+    if (st.isSymbolicLink()) return null;
+  }
   return { rel: parts.join('/'), abs };
 }
 
@@ -119,25 +152,25 @@ async function walk(absDir, relDir) {
 const flat = (tree) => tree.flatMap((n) => (n.type === 'dir' ? flat(n.children) : [n.path]));
 
 async function findIndex(absDir) {
-  const names = await fsp.readdir(absDir).catch(() => []);
+  const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
   for (const want of INDEX_NAMES) {
-    const hit = names.find((n) => n.toLowerCase() === want);
-    if (hit) return path.join(absDir, hit);
+    const hit = entries.find((e) => e.isFile() && e.name.toLowerCase() === want); // Dirent: symlinks are not files
+    if (hit) return path.join(absDir, hit.name);
   }
   return null;
 }
 
 // ---------- API logic ----------
 async function listProjects() {
-  const entries = await fsp.readdir(DOCS, { withFileTypes: true }).catch(() => []);
+  const entries = await fsp.readdir(REAL_DOCS, { withFileTypes: true }).catch(() => []);
   const projects = [];
   for (const e of entries) {
     if (!e.isDirectory() || hidden(e.name)) continue;
-    const abs = path.join(DOCS, e.name);
+    const abs = path.join(REAL_DOCS, e.name);
     const files = flat(await walk(abs, e.name));
     let updated = (await statOrNull(abs))?.mtimeMs ?? 0;
     for (const f of files) {
-      const st = await statOrNull(path.join(DOCS, f));
+      const st = await statOrNull(path.join(REAL_DOCS, f));
       if (st && st.mtimeMs > updated) updated = st.mtimeMs;
     }
     let title = e.name, description = '';
@@ -154,13 +187,14 @@ async function listProjects() {
 }
 
 async function getPage(rel) {
-  const r = resolveSafe(rel);
+  const r = await resolveSafe(rel);
   if (!r || !r.rel) return null;
   let { abs, rel: relp } = r;
   let st = await statOrNull(abs);
   if (!st && !isMd(abs)) {
-    st = await statOrNull(abs + '.md');
-    if (st) { abs += '.md'; relp += '.md'; }
+    const r2 = await resolveSafe(relp + '.md');
+    st = r2 && await statOrNull(r2.abs);
+    if (st) { abs = r2.abs; relp = r2.rel; }
   }
   if (!st) return null;
 
@@ -168,10 +202,10 @@ async function getPage(rel) {
     const idx = await findIndex(abs);
     if (!idx) {
       const tree = await walk(abs, relp);
-      const lines = [`# ${path.basename(abs)}`, ''];
+      const lines = [`# ${escHtml(path.basename(abs))}`, ''];
       for (const n of tree) {
         const label = n.type === 'dir' ? `${n.name}/` : n.name.replace(/\.(md|markdown)$/i, '');
-        lines.push(`- [${label.replace(/[[\]]/g, '\\$&')}](${encodeURIComponent(n.name)}${n.type === 'dir' ? '/' : ''})`);
+        lines.push(`- [${escHtml(label).replace(/[[\]]/g, '\\$&')}](${encodeURIComponent(n.name)}${n.type === 'dir' ? '/' : ''})`);
       }
       if (!tree.length) lines.push('_No pages yet._');
       return { path: relp + '/', title: path.basename(abs), html: marked.parse(lines.join('\n')), generated: true, mtime: st.mtimeMs };
@@ -189,11 +223,11 @@ async function getPage(rel) {
 async function search(q, project) {
   q = q.trim().toLowerCase();
   if (!q) return [];
-  const base = project ? resolveSafe(project) : { rel: '', abs: DOCS };
+  const base = project ? await resolveSafe(project) : { rel: '', abs: REAL_DOCS };
   if (!base) return [];
   const results = [];
   for (const f of flat(await walk(base.abs, base.rel))) {
-    const src = await fsp.readFile(path.join(DOCS, f), 'utf8').catch(() => '');
+    const src = await fsp.readFile(path.join(REAL_DOCS, f), 'utf8').catch(() => '');
     const lower = src.toLowerCase();
     const title = titleOf(src, path.basename(f));
     const first = lower.indexOf(q);
@@ -236,9 +270,11 @@ function authorized(req) {
 }
 
 async function handleRaw(req, res, rel, url) {
-  const r = resolveSafe(rel);
+  const r = await resolveSafe(rel);
   if (!r || !r.rel) return send(res, 400, { error: 'invalid path' });
-  if (req.method === 'GET' || req.method === 'HEAD') return serveFile(res, r.abs, MIME['.md']);
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return isMd(r.abs) ? serveFile(res, r.abs, MIME['.md']) : send(res, 404, { error: 'not found' });
+  }
   if (req.method !== 'PUT' && req.method !== 'DELETE') return send(res, 405, { error: 'use GET, PUT or DELETE' });
   if (!TOKEN) return send(res, 403, { error: 'writes disabled: server has no API_TOKEN configured' });
   if (!authorized(req)) return send(res, 401, { error: 'unauthorized: send Authorization: Bearer <API_TOKEN>' });
@@ -256,6 +292,7 @@ async function handleRaw(req, res, rel, url) {
   }
 
   if (!r.rel.includes('/')) return send(res, 400, { error: 'files must live inside a project folder, e.g. myproject/README.md' });
+  if (!allowedFile(r.abs)) return send(res, 400, { error: `file type not allowed; use one of ${[...ALLOWED_EXT].join(' ')}` });
   if (st?.isDirectory()) return send(res, 409, { error: 'path is a directory' });
   const body = await readBody(req);
   await atomicWrite(r.abs, body);
@@ -270,7 +307,7 @@ async function serveFile(res, abs, type) {
   let mime = type || MIME[ext] || 'application/octet-stream';
   if (!type && ext === '.html') mime = 'text/plain; charset=utf-8';
   const headers = { 'Content-Type': mime, 'Content-Length': st.size, 'Cache-Control': 'no-cache' };
-  if (ext === '.svg') headers['Content-Security-Policy'] = "script-src 'none'";
+  if (ext === '.svg') headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
   res.writeHead(200, headers);
   fs.createReadStream(abs).pipe(res);
 }
@@ -278,6 +315,7 @@ async function serveFile(res, abs, type) {
 function serveStatic(res, rel) {
   if (rel === 'hljs-light.css') return serveFile(res, path.join(HLJS_STYLES, 'github.css'));
   if (rel === 'hljs-dark.css') return serveFile(res, path.join(HLJS_STYLES, 'github-dark.css'));
+  if (rel === 'purify.js') return serveFile(res, path.join(MODULES, 'dompurify/dist/purify.es.mjs'), MIME['.js']);
   const abs = path.join(PUBLIC, path.normalize('/' + rel));
   return serveFile(res, abs, abs.endsWith('.html') ? MIME['.html'] : undefined);
 }
@@ -291,6 +329,12 @@ function notify(rel) {
   if (!rel) return;
   rel = rel.split(path.sep).join('/');
   if (rel.split('/').some(hidden)) return;
+  // Announce only servable files by name. For anything else, announce its folder,
+  // so clients still refresh without learning the names of non-public files.
+  if (!allowedFile(rel)) {
+    if (!rel.includes('/')) return;
+    rel = rel.slice(0, rel.lastIndexOf('/'));
+  }
   pending.add(rel);
   clearTimeout(flushTimer);
   flushTimer = setTimeout(() => {
@@ -318,7 +362,7 @@ async function snapshot(absDir, relDir, map) {
     const rel = relDir ? `${relDir}/${e.name}` : e.name;
     const abs = path.join(absDir, e.name);
     if (e.isDirectory()) await snapshot(abs, rel, map);
-    else {
+    else if (e.isFile()) {
       const st = await statOrNull(abs);
       if (st) map.set(rel, `${st.mtimeMs}:${st.size}`);
     }
@@ -328,7 +372,7 @@ async function snapshot(absDir, relDir, map) {
 function startWatcher() {
   if (!POLL_MS) {
     try {
-      fs.watch(DOCS, { recursive: true }, (_ev, f) => notify(f?.toString()))
+      fs.watch(REAL_DOCS, { recursive: true }, (_ev, f) => notify(f?.toString()))
         .on('error', (e) => console.error('watcher error:', e.message));
       console.log('live updates: inotify');
       return;
@@ -339,7 +383,7 @@ function startWatcher() {
   let prev = null;
   const scan = async () => {
     const next = new Map();
-    await snapshot(DOCS, '', next);
+    await snapshot(REAL_DOCS, '', next);
     if (prev) {
       for (const [k, v] of next) if (prev.get(k) !== v) notify(k);
       for (const k of prev.keys()) if (!next.has(k)) notify(k);
@@ -353,6 +397,7 @@ function startWatcher() {
 
 // ---------- router ----------
 const server = http.createServer(async (req, res) => {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
   try {
     const url = new URL(req.url, 'http://localhost');
     let p;
@@ -366,7 +411,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/events') return sse(req, res);
     if (p === '/api/projects') return send(res, 200, await listProjects());
     if (p === '/api/tree') {
-      const r = resolveSafe(q('project'));
+      const r = await resolveSafe(q('project'));
       if (!r?.rel) return send(res, 400, { error: 'missing or invalid ?project=' });
       return send(res, 200, await walk(r.abs, r.rel));
     }
@@ -377,18 +422,21 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
     if (p.startsWith('/files/')) {
-      const r = resolveSafe(p.slice('/files/'.length));
-      return r ? await serveFile(res, r.abs) : send(res, 400, { error: 'invalid path' });
+      const r = await resolveSafe(p.slice('/files/'.length));
+      if (!r) return send(res, 400, { error: 'invalid path' });
+      return allowedFile(r.abs) ? await serveFile(res, r.abs) : send(res, 404, { error: 'not found' });
     }
     if (p.startsWith('/static/')) return await serveStatic(res, p.slice('/static/'.length));
     return await serveStatic(res, 'index.html'); // SPA routes: /, /p/..., /search
   } catch (e) {
     if (!e.status) console.error(e);
-    if (!res.headersSent) send(res, e.status || 500, { error: e.message });
+    // Only deliberate errors carry their message; others could leak internal paths.
+    if (!res.headersSent) send(res, e.status || 500, { error: e.status ? e.message : 'internal error' });
     else res.end();
   }
 });
 
 await fsp.mkdir(DOCS, { recursive: true });
+REAL_DOCS = await fsp.realpath(DOCS);
 startWatcher();
-server.listen(PORT, () => console.log(`docs-hub listening on :${PORT}, serving ${DOCS}`));
+server.listen(PORT, () => console.log(`docs-hub listening on :${PORT}, serving ${REAL_DOCS}`));

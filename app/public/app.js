@@ -1,3 +1,5 @@
+import DOMPurify from '/static/purify.js';
+
 const $ = (s, root = document) => root.querySelector(s);
 const main = $('#main'), sidebar = $('#sidebar'), toc = $('#toc'), crumbs = $('#crumbs');
 const searchBox = $('#search'), live = $('#live'), toastEl = $('#toast');
@@ -37,6 +39,13 @@ function toast(msg, isError = false) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (toastEl.className = ''), isError ? 5000 : 1800);
 }
+
+// Rendered markdown can carry raw HTML: strip scripts, handlers, javascript: URLs,
+// frames, forms and inline styles before it touches the DOM.
+const sanitize = (html) => DOMPurify.sanitize(html, {
+  FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed', 'base', 'meta', 'link'],
+  FORBID_ATTR: ['style', 'srcdoc', 'formaction'],
+});
 
 // ---------- routing ----------
 function parseRoute() {
@@ -154,7 +163,7 @@ async function showPage(p, { keepScroll = false } = {}) {
       <span class="spacer"></span>
       ${page.generated ? '' : `<a class="btn" href="/api/raw/${enc(page.path)}" target="_blank">Raw</a>`}
     </div>
-    <article class="md">${page.html}</article>`;
+    <article class="md">${sanitize(page.html)}</article>`;
   const article = $('article', main);
   fixLinks(article, page.path);
   buildToc(article);

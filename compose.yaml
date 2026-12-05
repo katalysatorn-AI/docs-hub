@@ -6,6 +6,16 @@ services:
     restart: unless-stopped
     # Run as the host user so files written via the API stay editable on the host.
     user: "1000:1000"
+    # Hardening: immutable root fs, no Linux capabilities, no privilege escalation, bounded resources.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 100
     environment:
       - DOCS_DIR=/docs
       - PORT=3000
