@@ -4,11 +4,15 @@ const $ = (s, root = document) => root.querySelector(s);
 const main = $('#main'), sidebar = $('#sidebar'), toc = $('#toc'), crumbs = $('#crumbs');
 const searchBox = $('#search'), live = $('#live'), toastEl = $('#toast');
 
-const state = { project: null, tree: null, page: null, notFound: null, closedDirs: new Set() };
+// v: release being browsed (?v=1.0), versions: releases the project has docs for.
+const state = { project: null, tree: null, page: null, notFound: null, closedDirs: new Set(), v: null, versions: [] };
 
 // ---------- utils ----------
 const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Keep a page link inside the release being browsed.
+const withV = (href) => (state.v ? `${href}${href.includes('?') ? '&' : '?'}v=${encodeURIComponent(state.v)}` : href);
+const vLabel = (v) => 'v' + String(v).replace(/^v/i, '');
 const label = (name) => (/^(readme|index)\.md$/i.test(name) ? 'Overview' : name.replace(/\.(md|markdown)$/i, ''));
 
 function ago(ms) {
@@ -59,7 +63,7 @@ function parseRoute() {
     return {
       project: parts[1], rest: parts.slice(2).join('/'),
       history: sp.has('history'), changes: sp.has('changes'), rev: sp.get('rev'), diff: sp.get('diff'),
-      commit: sp.get('commit') || '',
+      commit: sp.get('commit') || '', v: sp.get('v') || null,
     };
   }
   return { project: null };
@@ -73,11 +77,13 @@ function navigate(url, replace = false) {
 
 async function route(opts = {}) {
   const r = parseRoute();
+  const vChanged = (r.v || null) !== state.v;
+  state.v = r.v || null;
   if (r.project !== state.project) {
     state.project = r.project;
-    state.tree = null;
+    state.tree = null; state.versions = [];
     if (r.project) await loadTree(); else sidebar.innerHTML = '';
-  }
+  } else if (vChanged && state.tree) renderTree();
   try {
     if (r.search) return await showSearch(r.q, r.project);
     if (!r.project) return await showHome();
@@ -86,6 +92,7 @@ async function route(opts = {}) {
     if (r.history) return await showHistory(p);
     if (r.diff) return await showDiff(p, r.diff);
     if (r.rev) return await showRevision(p, r.rev, opts);
+    if (r.v) return await showAtVersion(p, r.v, opts);
     await showPage(p, opts);
   } catch (e) {
     main.innerHTML = `<h1>Something went wrong</h1><p>${esc(e.message)}</p>`;
@@ -114,10 +121,16 @@ async function showHome() {
 
 async function loadTree() {
   const project = state.project;
-  let tree = [];
-  try { tree = await api('/api/tree?project=' + encodeURIComponent(project)); } catch { /* empty */ }
+  let tree = [], versions = [];
+  [tree, versions] = await Promise.all([
+    api('/api/tree?project=' + encodeURIComponent(project)).catch(() => []),
+    api('/api/versions?project=' + encodeURIComponent(project)).catch(() => []),
+  ]);
   if (project !== state.project) return;
   state.tree = tree;
+  state.versions = versions;
+  const picker = $('.version-picker', main);
+  if (picker) picker.outerHTML = versionPicker(picker.querySelector('select')?.dataset.path || state.page?.path || state.notFound);
   renderTree();
 }
 
@@ -125,10 +138,10 @@ function renderTree() {
   const p = state.project;
   const node = (n) => n.type === 'dir'
     ? `<details data-path="${esc(n.path)}" ${state.closedDirs.has(n.path) ? '' : 'open'}><summary>${esc(n.name)}</summary>${n.children.map(node).join('')}</details>`
-    : `<a href="/p/${enc(n.path)}" data-path="${esc(n.path)}">${esc(label(n.name))}</a>`;
+    : `<a href="${withV('/p/' + enc(n.path))}" data-path="${esc(n.path)}">${esc(label(n.name))}</a>`;
   sidebar.innerHTML = `
     <div class="side-head">
-      <a href="/p/${enc(p)}" class="proj">${esc(p)}</a>
+      <a href="${withV('/p/' + enc(p))}" class="proj">${esc(p)}</a>
       <a href="/p/${enc(p)}?changes" class="changes-link" title="Recent changes in this project">Changes</a>
     </div>
     <div class="tree">${(state.tree || []).map(node).join('') || '<p class="empty">No pages.</p>'}</div>`;
@@ -150,7 +163,7 @@ function renderCrumbs(path) {
     acc += (i ? '/' : '') + part;
     const last = i === parts.length - 1;
     const text = last ? label(part) : part;
-    return last ? `<span>${esc(text)}</span>` : `<a href="/p/${enc(acc)}">${esc(text)}</a>`;
+    return last ? `<span>${esc(text)}</span>` : `<a href="${withV('/p/' + enc(acc))}">${esc(text)}</a>`;
   }).join('<span class="sep">/</span>');
 }
 
@@ -178,6 +191,7 @@ async function showPage(p, { keepScroll = false } = {}) {
       <span class="meta">Updated ${ago(page.mtime)}</span>
       ${sourceBadges(page)}
       <span class="spacer"></span>
+      ${versionPicker(page.path)}
       ${page.generated ? '' : `<a class="btn" href="/p/${enc(page.path)}?history">History</a>
       <a class="btn" href="/api/raw/${enc(page.path)}" target="_blank">Raw</a>`}
     </div>
@@ -202,6 +216,57 @@ function renderArticle(page, keepScroll, scrollY) {
   if (keepScroll) window.scrollTo(0, scrollY);
   else if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
   else window.scrollTo(0, 0);
+}
+
+// ---------- versions ----------
+/** Dropdown of the project's releases; picking one shows the docs as they were for it. */
+function versionPicker(p) {
+  if (!state.versions.length || !p) return '<span class="version-picker"></span>';
+  const opts = [`<option value="">Latest</option>`].concat(state.versions.map((v) =>
+    `<option value="${esc(v.version)}"${v.version === state.v ? ' selected' : ''}>${esc(vLabel(v.version))}</option>`));
+  return `<label class="version-picker" title="Show the docs as they were for a release">Version
+    <select data-path="${esc(p)}">${opts.join('')}</select></label>`;
+}
+
+main.addEventListener('change', (e) => {
+  const sel = e.target.closest('.version-picker select');
+  if (!sel) return;
+  const base = '/p/' + enc(sel.dataset.path);
+  navigate(sel.value ? `${base}?v=${encodeURIComponent(sel.value)}` : base);
+});
+
+async function showAtVersion(p, v, { keepScroll = false } = {}) {
+  document.body.classList.remove('home');
+  const scrollY = window.scrollY;
+  let page;
+  try {
+    page = await api(`/api/page?path=${encodeURIComponent(p)}&version=${encodeURIComponent(v)}`);
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    state.page = null; state.notFound = p;
+    toc.innerHTML = ''; renderCrumbs(p); markActive();
+    main.innerHTML = `
+      <div class="page-actions"><span class="spacer"></span>${versionPicker(p)}</div>
+      <h1>Not in ${esc(vLabel(v))}</h1>
+      <p>No saved version of <code>${esc(p)}</code> belongs to ${esc(vLabel(v))} or an earlier release.</p>
+      <p><a href="/p/${enc(p)}">Latest version</a> · <a href="/p/${enc(p)}?history">History</a></p>`;
+    return;
+  }
+  state.page = page; state.notFound = null;
+  document.title = `${page.title} (${vLabel(v)}) · ${state.project}`;
+  const exact = page.version === v;
+  main.innerHTML = `
+    <div class="rev-banner">
+      <span>Docs for <b>${esc(vLabel(v))}</b>${exact ? '' : `, unchanged since ${esc(vLabel(page.version))}`}
+        · saved ${esc(fmtDate(page.mtime))}</span>
+      ${page.commit ? `<span class="badge mono" title="Documents commit ${esc(page.commit)}">${esc(String(page.commit).slice(0, 7))}</span>` : ''}
+      <span class="spacer"></span>
+      ${versionPicker(page.path)}
+      <a class="btn" href="/p/${enc(page.path)}?history">History</a>
+      <a class="btn" href="/p/${enc(page.path)}">Latest</a>
+    </div>
+    <article class="md">${sanitize(page.html)}</article>`;
+  renderArticle(page, keepScroll, scrollY);
 }
 
 // ---------- history views ----------
@@ -231,7 +296,8 @@ async function showHistory(p) {
         <td>${sourceBadges(v) || '<span class="meta">–</span>'}</td>
         <td>${v.event === 'delete' ? '<span class="ev del">deleted</span>'
           : `<span class="ev ${v.event}">${v.event === 'create' ? 'created' : 'edited'}</span>${i === 0 && live ? ' <span class="ev cur">current</span>' : ''}`}</td>
-        <td class="actions">${v.rev ? `<a href="/p/${enc(h.path)}?rev=${v.rev}">View</a> · <a href="/p/${enc(h.path)}?diff=${v.rev}">Diff</a>` : ''}</td>
+        <td class="actions">${v.rev ? `<a href="/p/${enc(h.path)}?rev=${v.rev}">View</a> · <a href="/p/${enc(h.path)}?diff=${v.rev}">Diff</a>` : ''}${v.rev && v.version
+          ? ` · <a href="/p/${enc(h.path)}?v=${encodeURIComponent(v.version)}" title="Browse all docs as of this release">Browse ${esc(vLabel(v.version))}</a>` : ''}</td>
       </tr>`).join('')}</tbody></table>` : '<p class="empty">No history recorded yet.</p>'}`;
   window.scrollTo(0, 0);
 }
@@ -372,7 +438,7 @@ function fixLinks(root, docPath) {
     const u = new URL(href, base);
     const last = u.pathname.split('/').pop();
     const isPage = /\.(md|markdown)$/i.test(last) || !last.includes('.');
-    a.setAttribute('href', isPage ? u.pathname + u.hash : '/files/' + u.pathname.slice(3));
+    a.setAttribute('href', isPage ? withV(u.pathname) + u.hash : '/files/' + u.pathname.slice(3));
   }
   for (const img of root.querySelectorAll('img[src]')) {
     const src = img.getAttribute('src');
@@ -425,7 +491,7 @@ function onChange(paths) {
   if (!proj || !paths.some((p) => p === proj || p.startsWith(proj + '/'))) return;
 
   clearTimeout(treeTimer);
-  treeTimer = setTimeout(loadTree, 100);
+  treeTimer = setTimeout(loadTree, 800); // after history is written, so new releases show up
 
   const cur = state.page?.path;
   // History is written a moment after the file changes, so history views wait a little longer.

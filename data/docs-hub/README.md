@@ -62,6 +62,9 @@ $EDITOR /opt/stacks/docs/data/my-project/README.md
 | `GET` | `/api/history?project=NAME[&commit=SHA][&version=X]` | Recent changes across a project, optionally only those for one commit or version |
 | `GET` | `/api/raw/<project>/<path>.md?rev=REV` | Raw markdown of an old version |
 | `GET` | `/api/page?path=<project>/<path>.md&rev=REV` | Rendered old version |
+| `GET` | `/api/versions?project=NAME` or `?path=<page>` | Releases (`version:` values) that have docs, newest first |
+| `GET` | `/api/page?path=<project>/<path>&version=1.0.0` | A page as it was for a release |
+| `GET` | `/api/raw/<project>/<path>.md?version=1.0.0` | Raw markdown of a page for a release |
 
 ```bash
 # create / update a page
@@ -85,6 +88,12 @@ Edits made while the server was down are picked up at the next start.
 In the UI, open **History** on a page to see, view and diff old versions,
 or **Changes** in the sidebar to see recent changes across the project.
 Deleted pages keep their history.
+
+**Browsing an older release.** Once pages carry `version:`, a **Version** dropdown appears above each page.
+Pick `1.0.0` and every page shows as it was for 1.0.0, even after it was updated for 1.1.0.
+Links keep you in that release until you pick **Latest**. The URL is `/p/<project>/<page>?v=1.0.0`.
+For each page, docs-hub shows its last save pinned to that version.
+If the page was not updated for that release, it shows the last save from the newest earlier release.
 
 Pin each page to the state of the code it describes with frontmatter:
 

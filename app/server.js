@@ -334,6 +334,97 @@ async function projectHistory(project, { commit, version, limit = 200 }) {
   return out.sort((a, b) => b.ts - a.ts).slice(0, limit);
 }
 
+/** Order release strings like 1.2.10 > 1.2.9 > 1.2.0-rc.1; a leading "v" is ignored. */
+function cmpVersion(a, b) {
+  const parse = (v) => {
+    const [core, pre] = String(v).trim().replace(/^v/i, '').split(/-(.*)/s);
+    return { core: core.split('.'), pre: pre === undefined ? undefined : pre.split('.') };
+  };
+  const seg = (x, y) => {
+    if (x === y) return 0;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx && ny) return Math.sign(Number(x) - Number(y));
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : 1;
+  };
+  const A = parse(a), B = parse(b);
+  for (let i = 0; i < Math.max(A.core.length, B.core.length); i++) {
+    const c = seg(A.core[i] ?? '0', B.core[i] ?? '0');
+    if (c) return c;
+  }
+  if (!A.pre || !B.pre) return A.pre ? -1 : B.pre ? 1 : 0; // a pre-release sorts before its release
+  for (let i = 0; i < Math.max(A.pre.length, B.pre.length); i++) {
+    if (A.pre[i] === undefined) return -1;
+    if (B.pre[i] === undefined) return 1;
+    const c = seg(A.pre[i], B.pre[i]);
+    if (c) return c;
+  }
+  return 0;
+}
+
+/**
+ * The save of a page that belongs to a release: the last save pinned to exactly that
+ * version, else the last save of the newest earlier version (the page did not change for it).
+ */
+function saveForVersion(log, want) {
+  let best = null;
+  for (const e of log) {
+    if (!e.rev || !e.version) continue;
+    if (e.version === want) { best = e; continue; }
+    if (best?.version === want || cmpVersion(e.version, want) > 0) continue;
+    if (!best || cmpVersion(e.version, best.version) >= 0) best = e;
+  }
+  return best;
+}
+
+/** Page file a URL path points at: a folder means its README/index, a bare name means name.md. */
+async function pageFile(rel) {
+  const r = await resolveSafe(rel);
+  if (!r?.rel) return null;
+  const st = await statOrNull(r.abs);
+  if (st?.isDirectory()) {
+    const idx = await findIndex(r.abs);
+    return idx ? `${r.rel}/${path.basename(idx)}` : null;
+  }
+  if (isMd(r.rel)) return r.rel;
+  return (await resolveSafe(r.rel + '.md'))?.rel ?? null;
+}
+
+async function getVersionPage(rel, version) {
+  const file = await pageFile(rel);
+  if (!file) return null;
+  const entry = saveForVersion(await readLog(file), version);
+  if (!entry) return null;
+  const src = await fsp.readFile(path.join(histDir(file), `${entry.rev}.md`), 'utf8').catch(() => null);
+  return src == null ? null : renderDoc(file, src, { rev: entry.rev, mtime: entry.ts, atVersion: version });
+}
+
+/** Releases a project or page has docs for, newest first. */
+async function listVersions({ project, page }) {
+  let files;
+  if (page) {
+    const f = await pageFile(page);
+    files = f ? [f] : [];
+  } else {
+    const r = await resolveSafe(project);
+    if (!r?.rel || r.rel.includes('/')) return null;
+    files = await trackedFiles(histDir(r.rel), r.rel);
+  }
+  const seen = new Map();
+  for (const f of files) {
+    for (const e of await readLog(f)) {
+      if (!e.rev || !e.version) continue;
+      const v = seen.get(e.version) || { version: e.version, pages: new Set(), updated: 0 };
+      v.pages.add(f);
+      v.updated = Math.max(v.updated, e.ts);
+      seen.set(e.version, v);
+    }
+  }
+  return [...seen.values()]
+    .map((v) => ({ version: v.version, pages: v.pages.size, updated: v.updated }))
+    .sort((a, b) => cmpVersion(b.version, a.version));
+}
+
 async function readRevision(rel, rev) {
   if (!REV_RE.test(rev || '')) return null;
   const r = await resolveSafe(rel);
@@ -403,6 +494,12 @@ async function handleRaw(req, res, rel, url) {
   if (!r || !r.rel) return send(res, 400, { error: 'invalid path' });
   if (req.method === 'GET' || req.method === 'HEAD') {
     if (!isMd(r.abs)) return send(res, 404, { error: 'not found' });
+    const version = url.searchParams.get('version');
+    if (version != null) {
+      const entry = saveForVersion(await readLog(r.rel), version);
+      const hit = entry && await readRevision(r.rel, entry.rev);
+      return hit ? send(res, 200, hit.src, MIME['.md']) : send(res, 404, { error: `no save for version ${version}` });
+    }
     const rev = url.searchParams.get('rev');
     if (rev == null) return serveFile(res, r.abs, MIME['.md']);
     const hit = await readRevision(r.rel, rev);
@@ -553,7 +650,9 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await walk(r.abs, r.rel));
     }
     if (p === '/api/page') {
-      const page = q('rev') != null ? await getRevisionPage(q('path'), q('rev')) : await getPage(q('path'));
+      const page = q('rev') != null ? await getRevisionPage(q('path'), q('rev'))
+        : q('version') != null ? await getVersionPage(q('path'), q('version'))
+          : await getPage(q('path'));
       return page ? send(res, 200, page) : send(res, 404, { error: 'not found' });
     }
     if (p === '/api/history') {
@@ -565,6 +664,10 @@ const server = http.createServer(async (req, res) => {
         commit: q('commit'), version: q('version'), limit: Math.min(Number(q('limit')) || 200, 1000),
       });
       return h ? send(res, 200, h) : send(res, 400, { error: 'pass ?path=<page.md> or ?project=NAME' });
+    }
+    if (p === '/api/versions') {
+      const v = (q('path') || q('project')) && await listVersions({ page: q('path'), project: q('project') });
+      return v ? send(res, 200, v) : send(res, 400, { error: 'pass ?project=NAME or ?path=<page>' });
     }
     if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
