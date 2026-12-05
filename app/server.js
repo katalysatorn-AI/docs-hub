@@ -134,8 +134,8 @@ function cmpEntries(a, b) {
   return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-/** Tree of markdown files (dirs without markdown are omitted). */
-async function walk(absDir, relDir) {
+/** Tree of markdown files (dirs without markdown are omitted). With titles, file nodes carry their page title. */
+async function walk(absDir, relDir, titles = false) {
   let entries;
   try { entries = await fsp.readdir(absDir, { withFileTypes: true }); } catch { return []; }
   const out = [];
@@ -144,10 +144,12 @@ async function walk(absDir, relDir) {
     const rel = relDir ? `${relDir}/${e.name}` : e.name;
     const abs = path.join(absDir, e.name);
     if (e.isDirectory()) {
-      const children = await walk(abs, rel);
+      const children = await walk(abs, rel, titles);
       if (children.length) out.push({ type: 'dir', name: e.name, path: rel, children });
     } else if (e.isFile() && isMd(e.name)) {
-      out.push({ type: 'file', name: e.name, path: rel });
+      const node = { type: 'file', name: e.name, path: rel };
+      if (titles) node.title = titleOf(await fsp.readFile(abs, 'utf8').catch(() => ''), e.name);
+      out.push(node);
     }
   }
   return out.sort(cmpEntries);
@@ -659,7 +661,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/tree') {
       const r = await resolveSafe(q('project'));
       if (!r?.rel) return send(res, 400, { error: 'missing or invalid ?project=' });
-      return send(res, 200, await walk(r.abs, r.rel));
+      return send(res, 200, await walk(r.abs, r.rel, true));
     }
     if (p === '/api/page') {
       const page = q('rev') != null ? await getRevisionPage(q('path'), q('rev'))

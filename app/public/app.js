@@ -13,7 +13,12 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 // Keep a page link inside the release being browsed.
 const withV = (href) => (state.v ? `${href}${href.includes('?') ? '&' : '?'}v=${encodeURIComponent(state.v)}` : href);
 const vLabel = (v) => 'v' + String(v).replace(/^v/i, '');
-const label = (name) => (/^(readme|index)\.md$/i.test(name) ? 'Overview' : name.replace(/\.(md|markdown)$/i, ''));
+/** Sidebar label: a tree node's page title, or a bare file name with its extension dropped. */
+const label = (n) => {
+  const name = typeof n === 'string' ? n : n.name;
+  if (/^(readme|index)\.md$/i.test(name)) return 'Overview';
+  return n.title || name.replace(/\.(md|markdown)$/i, '');
+};
 
 function ago(ms) {
   if (!ms) return 'never';
@@ -136,7 +141,7 @@ function renderTree() {
   const p = state.project;
   const node = (n) => n.type === 'dir'
     ? `<details data-path="${esc(n.path)}" ${state.closedDirs.has(n.path) ? '' : 'open'}><summary>${esc(n.name)}</summary>${n.children.map(node).join('')}</details>`
-    : `<a href="${withV('/p/' + enc(n.path))}" data-path="${esc(n.path)}">${esc(label(n.name))}</a>`;
+    : `<a href="${withV('/p/' + enc(n.path))}" data-path="${esc(n.path)}">${esc(label(n))}</a>`;
   sidebar.innerHTML = `
     <div class="side-head">
       <a href="${withV('/p/' + enc(p))}" class="proj">${esc(p)}</a>
