@@ -19,3 +19,12 @@ Options (set in `.env`):
 | `POLL_INTERVAL_MS` | `0` | Poll for changes instead of using inotify. Only needed for mounts without inotify, such as `/mnt/c/...` on WSL |
 
 Only `app/` is code. Content in `data/` is mounted, never baked into the image.
+
+## License
+
+docs-hub is source-available under the [docs-hub Noncommercial License 1.0.0](LICENSE.md), based on PolyForm Noncommercial 1.0.0.
+
+- **Free:** personal use, hobby projects, study and research, and use by charities, schools and other educational institutions, and public research organizations.
+- **Needs a paid license:** any commercial use, including use by or for a business, and any use by government bodies or agencies.
+
+For commercial or government licensing, email me@katalysatorn.xyz.
