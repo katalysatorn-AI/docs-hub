@@ -23,6 +23,8 @@ services:
       - PORT=3000
       # Writes (PUT/DELETE) need "Authorization: Bearer <token>". Unset = API is read-only.
       - API_TOKEN=${API_TOKEN:-}
+      # Page history in /docs/.history. Set to 0 to turn it off.
+      - HISTORY=${HISTORY:-1}
       # Set to e.g. 1000 to poll instead of inotify (only needed on mounts without inotify, like /mnt/c).
       - POLL_INTERVAL_MS=${POLL_INTERVAL_MS:-0}
     volumes:

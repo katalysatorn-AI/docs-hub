@@ -16,6 +16,9 @@ const PUBLIC = path.join(import.meta.dirname, 'public');
 const MODULES = path.join(import.meta.dirname, 'node_modules');
 const HLJS_STYLES = path.join(MODULES, 'highlight.js/styles');
 const INDEX_NAMES = ['readme.md', 'index.md'];
+// Page history: every saved version of a .md file is kept under <docs>/.history (HISTORY=0 turns it off).
+let HISTORY = process.env.HISTORY !== '0';
+const REV_RE = /^[0-9a-f]{16}$/;
 
 const marked = new Marked(
   markedHighlight({
@@ -56,6 +59,7 @@ const SECURITY_HEADERS = {
 
 // Real path of the docs root, set at startup (DOCS itself may be a symlink or mount).
 let REAL_DOCS = DOCS;
+let HIST_ROOT = path.join(DOCS, '.history');
 
 // ---------- helpers ----------
 const hidden = (name) => name.startsWith('.') || name === 'node_modules';
@@ -216,8 +220,133 @@ async function getPage(rel) {
   }
   if (!st.isFile() || !isMd(abs)) return null;
   const src = await fsp.readFile(abs, 'utf8');
-  const { body } = splitFrontmatter(src);
-  return { path: relp, title: titleOf(src, path.basename(abs)), html: marked.parse(body), mtime: st.mtimeMs };
+  return renderDoc(relp, src, { mtime: st.mtimeMs });
+}
+
+function renderDoc(relp, src, extra) {
+  const { meta, body } = splitFrontmatter(src);
+  return {
+    path: relp, title: titleOf(src, path.basename(relp)), html: marked.parse(body),
+    commit: meta.commit || null, version: meta.version || null, ...extra,
+  };
+}
+
+// ---------- history ----------
+// Layout: .history/<project>/<path>.md/log.jsonl (one JSON line per change)
+//         .history/<project>/<path>.md/<rev>.md  (content, rev = first 16 hex of its sha256)
+// The commit/version a page documents come from its frontmatter (`commit:`, `version:`).
+const histDir = (rel) => path.join(HIST_ROOT, ...rel.split('/'));
+
+async function readLog(rel) {
+  const src = await fsp.readFile(path.join(histDir(rel), 'log.jsonl'), 'utf8').catch(() => '');
+  return src.split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+}
+
+async function snapshotFile(rel) {
+  const r = await resolveSafe(rel);
+  if (!r?.rel?.includes('/') || !isMd(r.rel)) return; // only pages inside a project
+  const log = await readLog(r.rel);
+  const last = log.at(-1);
+  const dir = histDir(r.rel);
+  const st = await fsp.lstat(r.abs).catch(() => null);
+  if (!st) {
+    if (last && last.event !== 'delete') {
+      await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify({ ts: Date.now(), event: 'delete' }) + '\n');
+    }
+    return;
+  }
+  if (!st.isFile()) return;
+  const buf = await fsp.readFile(r.abs);
+  const rev = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+  if (last?.rev === rev && last.event !== 'delete') return; // unchanged
+  await fsp.mkdir(dir, { recursive: true });
+  const blob = path.join(dir, `${rev}.md`);
+  if (!await statOrNull(blob)) await atomicWrite(blob, buf);
+  const { meta } = splitFrontmatter(buf.toString('utf8'));
+  const entry = {
+    rev, ts: Math.max(Math.round(st.mtimeMs), (last?.ts ?? 0) + 1), event: last && last.event !== 'delete' ? 'update' : 'create',
+    size: buf.length, commit: meta.commit || null, version: meta.version || null,
+  };
+  await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify(entry) + '\n');
+}
+
+// One queue per file, so two snapshots of the same page never interleave.
+const histQueue = new Map();
+function recordFile(rel) {
+  const next = (histQueue.get(rel) || Promise.resolve())
+    .then(() => snapshotFile(rel))
+    .catch((e) => console.error(`history: ${rel}:`, e.message));
+  histQueue.set(rel, next);
+  next.then(() => { if (histQueue.get(rel) === next) histQueue.delete(rel); });
+  return next;
+}
+
+/** Pages with a history log under .history/<relDir>. */
+async function trackedFiles(absDir, relDir, out = []) {
+  for (const e of await fsp.readdir(absDir, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isDirectory()) continue;
+    const rel = relDir ? `${relDir}/${e.name}` : e.name;
+    const abs = path.join(absDir, e.name);
+    if (isMd(e.name) && await statOrNull(path.join(abs, 'log.jsonl'))) out.push(rel);
+    await trackedFiles(abs, rel, out);
+  }
+  return out;
+}
+
+/** Bring the history of every page under a folder in line with the files on disk. */
+async function reconcile(prefix = '') {
+  const r = prefix ? await resolveSafe(prefix) : { rel: '', abs: REAL_DOCS };
+  if (!r) return;
+  const live = flat(await walk(r.abs, r.rel));
+  const tracked = await trackedFiles(r.rel ? histDir(r.rel) : HIST_ROOT, r.rel);
+  await Promise.all([...new Set([...live, ...tracked])].map(recordFile));
+}
+
+const histTimers = new Map();
+function scheduleHistory(rel) {
+  if (!HISTORY) return;
+  if (!isMd(rel) && allowedFile(rel)) return; // images and PDFs are not versioned
+  clearTimeout(histTimers.get(rel));
+  histTimers.set(rel, setTimeout(() => {
+    histTimers.delete(rel);
+    // Anything that is not a page may be a folder that was created, moved or removed.
+    (isMd(rel) ? recordFile(rel) : reconcile(rel)).catch((e) => console.error('history:', e.message));
+  }, 300));
+}
+
+async function pageHistory(rel) {
+  const r = await resolveSafe(rel);
+  if (!r?.rel || !isMd(r.rel)) return null;
+  return { path: r.rel, versions: (await readLog(r.rel)).reverse() };
+}
+
+async function projectHistory(project, { commit, version, limit = 200 }) {
+  const r = await resolveSafe(project);
+  if (!r?.rel || r.rel.includes('/')) return null;
+  const out = [];
+  for (const f of await trackedFiles(histDir(r.rel), r.rel)) {
+    for (const e of await readLog(f)) {
+      if (commit && !(e.commit || '').startsWith(commit)) continue;
+      if (version && e.version !== version) continue;
+      out.push({ path: f, ...e });
+    }
+  }
+  return out.sort((a, b) => b.ts - a.ts).slice(0, limit);
+}
+
+async function readRevision(rel, rev) {
+  if (!REV_RE.test(rev || '')) return null;
+  const r = await resolveSafe(rel);
+  if (!r?.rel || !isMd(r.rel)) return null;
+  const src = await fsp.readFile(path.join(histDir(r.rel), `${rev}.md`), 'utf8').catch(() => null);
+  return src == null ? null : { rel: r.rel, src };
+}
+
+async function getRevisionPage(rel, rev) {
+  const hit = await readRevision(rel, rev);
+  if (!hit) return null;
+  const entry = (await readLog(hit.rel)).find((e) => e.rev === rev) || {};
+  return renderDoc(hit.rel, hit.src, { rev, mtime: entry.ts ?? null });
 }
 
 async function search(q, project) {
@@ -273,7 +402,11 @@ async function handleRaw(req, res, rel, url) {
   const r = await resolveSafe(rel);
   if (!r || !r.rel) return send(res, 400, { error: 'invalid path' });
   if (req.method === 'GET' || req.method === 'HEAD') {
-    return isMd(r.abs) ? serveFile(res, r.abs, MIME['.md']) : send(res, 404, { error: 'not found' });
+    if (!isMd(r.abs)) return send(res, 404, { error: 'not found' });
+    const rev = url.searchParams.get('rev');
+    if (rev == null) return serveFile(res, r.abs, MIME['.md']);
+    const hit = await readRevision(r.rel, rev);
+    return hit ? send(res, 200, hit.src, MIME['.md']) : send(res, 404, { error: 'revision not found' });
   }
   if (req.method !== 'PUT' && req.method !== 'DELETE') return send(res, 405, { error: 'use GET, PUT or DELETE' });
   if (!TOKEN) return send(res, 403, { error: 'writes disabled: server has no API_TOKEN configured' });
@@ -285,8 +418,10 @@ async function handleRaw(req, res, rel, url) {
     if (st.isDirectory()) {
       if (url.searchParams.get('recursive') !== '1') return send(res, 409, { error: 'is a directory; pass ?recursive=1' });
       await fsp.rm(r.abs, { recursive: true });
+      if (HISTORY) await reconcile(r.rel);
     } else {
       await fsp.unlink(r.abs);
+      if (HISTORY) await recordFile(r.rel);
     }
     return send(res, 200, { ok: true, deleted: r.rel });
   }
@@ -296,6 +431,7 @@ async function handleRaw(req, res, rel, url) {
   if (st?.isDirectory()) return send(res, 409, { error: 'path is a directory' });
   const body = await readBody(req);
   await atomicWrite(r.abs, body);
+  if (HISTORY && isMd(r.abs)) await recordFile(r.rel);
   return send(res, st ? 200 : 201, { ok: true, path: r.rel, created: !st, bytes: body.length });
 }
 
@@ -329,6 +465,7 @@ function notify(rel) {
   if (!rel) return;
   rel = rel.split(path.sep).join('/');
   if (rel.split('/').some(hidden)) return;
+  scheduleHistory(rel);
   // Announce only servable files by name. For anything else, announce its folder,
   // so clients still refresh without learning the names of non-public files.
   if (!allowedFile(rel)) {
@@ -416,8 +553,18 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await walk(r.abs, r.rel));
     }
     if (p === '/api/page') {
-      const page = await getPage(q('path'));
+      const page = q('rev') != null ? await getRevisionPage(q('path'), q('rev')) : await getPage(q('path'));
       return page ? send(res, 200, page) : send(res, 404, { error: 'not found' });
+    }
+    if (p === '/api/history') {
+      if (q('path')) {
+        const h = await pageHistory(q('path'));
+        return h ? send(res, 200, h) : send(res, 400, { error: 'invalid ?path= (must be a .md page)' });
+      }
+      const h = q('project') && await projectHistory(q('project'), {
+        commit: q('commit'), version: q('version'), limit: Math.min(Number(q('limit')) || 200, 1000),
+      });
+      return h ? send(res, 200, h) : send(res, 400, { error: 'pass ?path=<page.md> or ?project=NAME' });
     }
     if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
@@ -438,5 +585,12 @@ const server = http.createServer(async (req, res) => {
 
 await fsp.mkdir(DOCS, { recursive: true });
 REAL_DOCS = await fsp.realpath(DOCS);
+HIST_ROOT = path.join(REAL_DOCS, '.history');
+if (HISTORY && (await fsp.lstat(HIST_ROOT).catch(() => null))?.isSymbolicLink()) {
+  console.error('history disabled: .history is a symlink');
+  HISTORY = false;
+}
 startWatcher();
+// Catch up on edits made while the server was down (first run: imports every page as its first version).
+if (HISTORY) reconcile().then(() => console.log('history: up to date')).catch((e) => console.error('history:', e.message));
 server.listen(PORT, () => console.log(`docs-hub listening on :${PORT}, serving ${REAL_DOCS}`));

@@ -57,7 +57,11 @@ $EDITOR /opt/stacks/docs/data/my-project/README.md
 | `PUT` | `/api/raw/<project>/<path>.md` | Create or replace a file (body = file content; folders auto-created) |
 | `DELETE` | `/api/raw/<project>/<path>.md` | Delete a file (`?recursive=1` for folders) |
 | `GET` | `/api/search?q=TEXT[&project=NAME]` | Full-text search |
-| `GET` | `/api/page?path=<project>/<path>` | Rendered HTML + metadata |
+| `GET` | `/api/page?path=<project>/<path>` | Rendered HTML + metadata (`commit`, `version` from frontmatter) |
+| `GET` | `/api/history?path=<project>/<path>.md` | Every saved version of a page, newest first |
+| `GET` | `/api/history?project=NAME[&commit=SHA][&version=X]` | Recent changes across a project, optionally only those for one commit or version |
+| `GET` | `/api/raw/<project>/<path>.md?rev=REV` | Raw markdown of an old version |
+| `GET` | `/api/page?path=<project>/<path>.md&rev=REV` | Rendered old version |
 
 ```bash
 # create / update a page
@@ -74,6 +78,33 @@ Writes need the API key: add `-H "Authorization: Bearer $DOCS_HUB_TOKEN"` to eve
 Claude sessions on this machine get `$DOCS_HUB_TOKEN` and `$DOCS_HUB_URL` from `~/.claude/settings.json`.
 The web UI is read-only.
 
+### History and source versions
+
+Every change to a `.md` page is saved, whether it came through the API or a direct file edit.
+Edits made while the server was down are picked up at the next start.
+In the UI, open **History** on a page to see, view and diff old versions,
+or **Changes** in the sidebar to see recent changes across the project.
+Deleted pages keep their history.
+
+Pin each page to the state of the code it describes with frontmatter:
+
+```markdown
+---
+commit: 3f2c9a1e8b7d
+version: 1.4.0
+---
+
+# Setup
+```
+
+- `commit:` is the git commit of the documented repository (`git rev-parse HEAD`). Use the full or short SHA.
+- `version:` is the release the page describes, such as a tag or `package.json` version.
+- Both are optional. The page header and each history entry show them.
+  `?commit=<sha prefix>` on `/api/history?project=...` lists every page saved for that commit.
+
+History lives in `<docs>/.history/` (hidden, never served directly).
+Set `HISTORY=0` to turn it off. Delete `.history/` to drop all history.
+
 ### Conventions
 
 1. Use one project folder per repository or service, with a lowercase-kebab-case name.
@@ -81,6 +112,7 @@ The web UI is read-only.
 3. Link between pages with **relative** links: `[setup](setup.md)`, `[db](architecture/database.md)`.
 4. Update existing pages instead of creating near-duplicates. Read the tree first (`ls -R` or `/api/tree`).
 5. Keep images next to the docs, for example in `images/`, and reference them relatively.
+6. When a page describes a codebase, set `commit:` (and `version:` if the project has releases) in its frontmatter, and update them every time you update the page.
 
 ## Markdown features
 

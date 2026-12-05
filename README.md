@@ -46,6 +46,7 @@ Options (set in `.env`):
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_TOKEN` | *(empty)* | Required for API writes (`PUT`/`DELETE`) as `Authorization: Bearer <token>`. If it is unset, the API is read-only. The web UI is always read-only. |
+| `HISTORY` | `1` | Keep every version of each page in `data/.history/`. Set to `0` to turn history off |
 | `POLL_INTERVAL_MS` | `0` | Poll for changes instead of using inotify. Only needed for mounts without inotify, such as `/mnt/c/...` on WSL |
 
 Only `app/` is code. Content in `data/` is mounted, never baked into the image.
