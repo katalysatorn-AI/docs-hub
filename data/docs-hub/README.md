@@ -28,7 +28,7 @@ show up in open browsers within a second. You never need to restart the containe
 ```
 
 - `README.md` or `index.md` is the landing page of a project or folder.
-- The first `# Heading` is the page title. You can also set it with frontmatter (`title:`).
+- The first `# Heading` is the page title. You can also set it with frontmatter (`title:`). The sidebar lists pages by title, not file name.
 - The project card shows the first paragraph of the README, or `description:` from its frontmatter.
 - Sorting is alphabetical and numbers sort naturally, so you can prefix files with `01-`, `02-` to order them.
 - Files and folders that start with `.` are ignored.
