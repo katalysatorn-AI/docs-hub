@@ -57,12 +57,12 @@ $EDITOR /opt/stacks/docs/data/my-project/README.md
 | `PUT` | `/api/raw/<project>/<path>.md` | Create or replace a file (body = file content; folders auto-created) |
 | `DELETE` | `/api/raw/<project>/<path>.md` | Delete a file (`?recursive=1` for folders) |
 | `GET` | `/api/search?q=TEXT[&project=NAME]` | Full-text search |
-| `GET` | `/api/page?path=<project>/<path>` | Rendered HTML + metadata (`commit`, `version` from frontmatter) |
+| `GET` | `/api/page?path=<project>/<path>` | Rendered HTML + metadata (`commit`, `version`: the project's current release) |
 | `GET` | `/api/history?path=<project>/<path>.md` | Every saved version of a page, newest first |
 | `GET` | `/api/history?project=NAME[&commit=SHA][&version=X]` | Recent changes across a project, optionally only those for one commit or version |
 | `GET` | `/api/raw/<project>/<path>.md?rev=REV` | Raw markdown of an old version |
 | `GET` | `/api/page?path=<project>/<path>.md&rev=REV` | Rendered old version |
-| `GET` | `/api/versions?project=NAME` or `?path=<page>` | Releases (`version:` values) that have docs, newest first |
+| `GET` | `/api/versions?project=NAME` | Releases the project has docs for, newest first |
 | `GET` | `/api/page?path=<project>/<path>&version=1.0.0` | A page as it was for a release |
 | `GET` | `/api/raw/<project>/<path>.md?version=1.0.0` | Raw markdown of a page for a release |
 
@@ -89,27 +89,35 @@ In the UI, open **History** on a page to see, view and diff old versions,
 or **Changes** in the sidebar to see recent changes across the project.
 Deleted pages keep their history.
 
-**Browsing an older release.** Once pages carry `version:`, a **Version** dropdown appears above each page.
-Pick `1.0.0` and every page shows as it was for 1.0.0, even after it was updated for 1.1.0.
-Links keep you in that release until you pick **Latest**. The URL is `/p/<project>/<page>?v=1.0.0`.
-For each page, docs-hub shows its last save pinned to that version.
-If the page was not updated for that release, it shows the last save from the newest earlier release.
-
-Pin each page to the state of the code it describes with frontmatter:
+**Releases are project-wide.** Set the release a project documents once, in the frontmatter of its top-level `README.md`:
 
 ```markdown
 ---
+version: 1.1.0
 commit: 3f2c9a1e8b7d
-version: 1.4.0
 ---
 
-# Setup
+# My Project
 ```
 
-- `commit:` is the git commit of the documented repository (`git rev-parse HEAD`). Use the full or short SHA.
-- `version:` is the release the page describes, such as a tag or `package.json` version.
-- Both are optional. The page header and each history entry show them.
-  `?commit=<sha prefix>` on `/api/history?project=...` lists every page saved for that commit.
+- `version:` is the release of the documented code, such as a tag or `package.json` version.
+- `commit:` is the git commit of the documented repository (`git rev-parse HEAD`), or the merge commit of a PR. Use the full or short SHA.
+- Both are optional. Page-level `version:` or `commit:` frontmatter is ignored.
+
+Every save of every page in the project is stamped with the README's `version:` and `commit:` at that moment.
+So, when you update docs for a new release:
+
+1. Bump `version:` (and `commit:`) in the project `README.md` first.
+2. Then update the pages that changed. Pages you don't touch carry over to the new release unchanged.
+
+**Browsing an older release.** Once a project has a `version:`, a **Version** dropdown appears in its sidebar.
+Pick `1.0.0` and every page shows as it was for 1.0.0, even after the project moved to 1.1.0.
+Links keep you in that release until you pick **Latest**. The URL is `/p/<project>/<page>?v=1.0.0`.
+For each page, docs-hub shows its last save made while the project was at that version.
+If the page did not change in that release, it shows its last save from an earlier release.
+Pages added later show "Not in v1.0.0"; pages deleted later still show for 1.0.0.
+
+**Changes** in the sidebar lists recent saves; click a version or commit badge to see every change made for it.
 
 History lives in `<docs>/.history/` (hidden, never served directly).
 Set `HISTORY=0` to turn it off. Delete `.history/` to drop all history.
@@ -121,7 +129,7 @@ Set `HISTORY=0` to turn it off. Delete `.history/` to drop all history.
 3. Link between pages with **relative** links: `[setup](setup.md)`, `[db](architecture/database.md)`.
 4. Update existing pages instead of creating near-duplicates. Read the tree first (`ls -R` or `/api/tree`).
 5. Keep images next to the docs, for example in `images/`, and reference them relatively.
-6. When a page describes a codebase, set `commit:` (and `version:` if the project has releases) in its frontmatter, and update them every time you update the page.
+6. When a project describes a codebase, set `version:` (if it has releases) and `commit:` in the project `README.md` frontmatter. Bump them before you update pages for a new release.
 
 ## Markdown features
 

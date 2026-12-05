@@ -63,7 +63,7 @@ function parseRoute() {
     return {
       project: parts[1], rest: parts.slice(2).join('/'),
       history: sp.has('history'), changes: sp.has('changes'), rev: sp.get('rev'), diff: sp.get('diff'),
-      commit: sp.get('commit') || '', v: sp.get('v') || null,
+      commit: sp.get('commit') || '', version: sp.get('version') || '', v: sp.get('v') || null,
     };
   }
   return { project: null };
@@ -88,7 +88,7 @@ async function route(opts = {}) {
     if (r.search) return await showSearch(r.q, r.project);
     if (!r.project) return await showHome();
     const p = r.project + (r.rest ? '/' + r.rest : '');
-    if (r.changes) return await showChanges(r.project, r.commit);
+    if (r.changes) return await showChanges(r.project, r.commit, r.version);
     if (r.history) return await showHistory(p);
     if (r.diff) return await showDiff(p, r.diff);
     if (r.rev) return await showRevision(p, r.rev, opts);
@@ -114,7 +114,7 @@ async function showHome() {
         <h3>${esc(p.title)}</h3>
         ${p.title !== p.name ? `<code>${esc(p.name)}</code>` : ''}
         <p>${esc(p.description)}</p>
-        <small>${p.pages} page${p.pages === 1 ? '' : 's'} · updated ${ago(p.updated)}</small>
+        <small>${p.version ? `${esc(vLabel(p.version))} · ` : ''}${p.pages} page${p.pages === 1 ? '' : 's'} · updated ${ago(p.updated)}</small>
       </a>`).join('')}</div>`
       : '<p class="empty">No projects yet.</p>'}`;
 }
@@ -129,8 +129,6 @@ async function loadTree() {
   if (project !== state.project) return;
   state.tree = tree;
   state.versions = versions;
-  const picker = $('.version-picker', main);
-  if (picker) picker.outerHTML = versionPicker(picker.querySelector('select')?.dataset.path || state.page?.path || state.notFound);
   renderTree();
 }
 
@@ -144,6 +142,7 @@ function renderTree() {
       <a href="${withV('/p/' + enc(p))}" class="proj">${esc(p)}</a>
       <a href="/p/${enc(p)}?changes" class="changes-link" title="Recent changes in this project">Changes</a>
     </div>
+    ${versionPicker()}
     <div class="tree">${(state.tree || []).map(node).join('') || '<p class="empty">No pages.</p>'}</div>`;
   for (const d of sidebar.querySelectorAll('details')) {
     d.addEventListener('toggle', () => (d.open ? state.closedDirs.delete(d.dataset.path) : state.closedDirs.add(d.dataset.path)));
@@ -191,7 +190,6 @@ async function showPage(p, { keepScroll = false } = {}) {
       <span class="meta">Updated ${ago(page.mtime)}</span>
       ${sourceBadges(page)}
       <span class="spacer"></span>
-      ${versionPicker(page.path)}
       ${page.generated ? '' : `<a class="btn" href="/p/${enc(page.path)}?history">History</a>
       <a class="btn" href="/api/raw/${enc(page.path)}" target="_blank">Raw</a>`}
     </div>
@@ -219,19 +217,20 @@ function renderArticle(page, keepScroll, scrollY) {
 }
 
 // ---------- versions ----------
-/** Dropdown of the project's releases; picking one shows the docs as they were for it. */
-function versionPicker(p) {
-  if (!state.versions.length || !p) return '<span class="version-picker"></span>';
+/** Project-wide release dropdown; picking one shows every page as it was for that release. */
+function versionPicker() {
+  if (!state.versions.length) return '';
   const opts = [`<option value="">Latest</option>`].concat(state.versions.map((v) =>
     `<option value="${esc(v.version)}"${v.version === state.v ? ' selected' : ''}>${esc(vLabel(v.version))}</option>`));
-  return `<label class="version-picker" title="Show the docs as they were for a release">Version
-    <select data-path="${esc(p)}">${opts.join('')}</select></label>`;
+  return `<label class="version-picker" title="Show this project's docs as they were for a release">Version
+    <select>${opts.join('')}</select></label>`;
 }
 
-main.addEventListener('change', (e) => {
+sidebar.addEventListener('change', (e) => {
   const sel = e.target.closest('.version-picker select');
   if (!sel) return;
-  const base = '/p/' + enc(sel.dataset.path);
+  // Stay on the current page if there is one, otherwise go to the project overview.
+  const base = '/p/' + enc(state.page?.path?.replace(/\/$/, '') || state.notFound || state.project);
   navigate(sel.value ? `${base}?v=${encodeURIComponent(sel.value)}` : base);
 });
 
@@ -246,9 +245,8 @@ async function showAtVersion(p, v, { keepScroll = false } = {}) {
     state.page = null; state.notFound = p;
     toc.innerHTML = ''; renderCrumbs(p); markActive();
     main.innerHTML = `
-      <div class="page-actions"><span class="spacer"></span>${versionPicker(p)}</div>
       <h1>Not in ${esc(vLabel(v))}</h1>
-      <p>No saved version of <code>${esc(p)}</code> belongs to ${esc(vLabel(v))} or an earlier release.</p>
+      <p><code>${esc(p)}</code> did not exist in ${esc(vLabel(v))} of this project.</p>
       <p><a href="/p/${enc(p)}">Latest version</a> · <a href="/p/${enc(p)}?history">History</a></p>`;
     return;
   }
@@ -257,11 +255,11 @@ async function showAtVersion(p, v, { keepScroll = false } = {}) {
   const exact = page.version === v;
   main.innerHTML = `
     <div class="rev-banner">
-      <span>Docs for <b>${esc(vLabel(v))}</b>${exact ? '' : `, unchanged since ${esc(vLabel(page.version))}`}
+      <span>${esc(state.project)} docs for <b>${esc(vLabel(v))}</b>${exact ? '' : page.version
+        ? ` · page unchanged since ${esc(vLabel(page.version))}` : ' · page unchanged since before the first release'}
         · saved ${esc(fmtDate(page.mtime))}</span>
       ${page.commit ? `<span class="badge mono" title="Documents commit ${esc(page.commit)}">${esc(String(page.commit).slice(0, 7))}</span>` : ''}
       <span class="spacer"></span>
-      ${versionPicker(page.path)}
       <a class="btn" href="/p/${enc(page.path)}?history">History</a>
       <a class="btn" href="/p/${enc(page.path)}">Latest</a>
     </div>
@@ -341,8 +339,8 @@ async function showDiff(p, rev) {
   window.scrollTo(0, 0);
 }
 
-async function showChanges(project, commit) {
-  const q = commit ? '&commit=' + encodeURIComponent(commit) : '';
+async function showChanges(project, commit, version) {
+  const q = (commit ? '&commit=' + encodeURIComponent(commit) : '') + (version ? '&version=' + encodeURIComponent(version) : '');
   const list = await api(`/api/history?project=${encodeURIComponent(project)}${q}`);
   document.body.classList.remove('home');
   state.page = null; state.notFound = null;
@@ -351,14 +349,16 @@ async function showChanges(project, commit) {
   document.title = `Changes · ${project}`;
   main.innerHTML = `
     <h1>Changes</h1>
-    <p class="meta">${commit ? `Pages that document commit <code>${esc(commit)}</code> · <a href="/p/${enc(project)}?changes">all changes</a>`
-      : 'Most recent page changes in this project. Click a commit to see every page saved for it.'}</p>
+    <p class="meta">${commit || version
+      ? `Changes made while the project was at ${version ? `<b>${esc(vLabel(version))}</b>` : ''}${commit && version ? ', ' : ''}${commit ? `commit <code>${esc(commit)}</code>` : ''}
+        · <a href="/p/${enc(project)}?changes">all changes</a>${version ? ` · <a href="/p/${enc(project)}?v=${encodeURIComponent(version)}">browse ${esc(vLabel(version))}</a>` : ''}`
+      : 'Most recent page changes in this project. Click a version or commit to see every change made for it.'}</p>
     ${list.length ? `<table class="history">
       <thead><tr><th>Saved</th><th>Page</th><th>Documents</th><th>Change</th></tr></thead>
       <tbody>${list.map((v) => `<tr>
         <td title="${esc(fmtDate(v.ts))}">${ago(v.ts)}</td>
         <td><a href="/p/${enc(v.path)}${v.rev ? `?diff=${v.rev}` : '?history'}">${esc(v.path.slice(project.length + 1))}</a></td>
-        <td>${v.version ? `<span class="badge">v${esc(String(v.version).replace(/^v/, ''))}</span>` : ''}${v.commit
+        <td>${v.version ? `<a class="badge" href="/p/${enc(project)}?changes&version=${encodeURIComponent(v.version)}">${esc(vLabel(v.version))}</a>` : ''}${v.commit
           ? `<a class="badge mono" href="/p/${enc(project)}?changes&commit=${encodeURIComponent(v.commit)}">${esc(String(v.commit).slice(0, 7))}</a>` : ''}</td>
         <td><span class="ev ${v.event === 'delete' ? 'del' : v.event}">${v.event === 'delete' ? 'deleted' : v.event === 'create' ? 'created' : 'edited'}</span></td>
       </tr>`).join('')}</tbody></table>` : '<p class="empty">No changes recorded.</p>'}`;

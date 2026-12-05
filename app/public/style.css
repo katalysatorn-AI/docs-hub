@@ -134,7 +134,8 @@ a.badge:hover { border-color: var(--accent); color: var(--accent); text-decorati
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; margin-bottom: 16px; font-size: 14px;
   border: 1px solid color-mix(in srgb, #d4a72c 60%, var(--border)); border-radius: 8px; background: color-mix(in srgb, #d4a72c 12%, var(--bg));
 }
-.version-picker { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.version-picker { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px; font-size: 13px; color: var(--muted); }
+.version-picker select { flex: 1; min-width: 0; }
 .version-picker select {
   font: inherit; font-size: 13px; padding: 3px 6px; border-radius: 6px;
   border: 1px solid var(--border); background: var(--bg-soft); color: var(--fg);

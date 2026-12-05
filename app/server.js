@@ -177,15 +177,16 @@ async function listProjects() {
       const st = await statOrNull(path.join(REAL_DOCS, f));
       if (st && st.mtimeMs > updated) updated = st.mtimeMs;
     }
-    let title = e.name, description = '';
+    let title = e.name, description = '', version = null, commit = null;
     const idx = await findIndex(abs);
     if (idx) {
       const src = await fsp.readFile(idx, 'utf8').catch(() => '');
       const { meta, body } = splitFrontmatter(src);
       title = titleOf(src, e.name);
       description = meta.description || firstParagraph(body);
+      version = meta.version || null; commit = meta.commit || null;
     }
-    projects.push({ name: e.name, title, description, pages: files.length, updated });
+    projects.push({ name: e.name, title, description, pages: files.length, updated, version, commit });
   }
   return projects.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
@@ -220,21 +221,30 @@ async function getPage(rel) {
   }
   if (!st.isFile() || !isMd(abs)) return null;
   const src = await fsp.readFile(abs, 'utf8');
-  return renderDoc(relp, src, { mtime: st.mtimeMs });
+  return renderDoc(relp, src, { mtime: st.mtimeMs, ...await projectMeta(relp) });
 }
 
 function renderDoc(relp, src, extra) {
-  const { meta, body } = splitFrontmatter(src);
-  return {
-    path: relp, title: titleOf(src, path.basename(relp)), html: marked.parse(body),
-    commit: meta.commit || null, version: meta.version || null, ...extra,
-  };
+  const { body } = splitFrontmatter(src);
+  return { path: relp, title: titleOf(src, path.basename(relp)), html: marked.parse(body), commit: null, version: null, ...extra };
+}
+
+/**
+ * The release a whole project documents: `version:` and `commit:` in the frontmatter
+ * of its top-level README.md (or index.md). Takes the project name or any path inside it.
+ */
+async function projectMeta(rel) {
+  const r = await resolveSafe(String(rel).split('/')[0]);
+  const idx = r?.rel && await findIndex(r.abs);
+  if (!idx) return { commit: null, version: null };
+  const { meta } = splitFrontmatter(await fsp.readFile(idx, 'utf8').catch(() => ''));
+  return { commit: meta.commit || null, version: meta.version || null };
 }
 
 // ---------- history ----------
 // Layout: .history/<project>/<path>.md/log.jsonl (one JSON line per change)
 //         .history/<project>/<path>.md/<rev>.md  (content, rev = first 16 hex of its sha256)
-// The commit/version a page documents come from its frontmatter (`commit:`, `version:`).
+// Each save is stamped with the project's version and commit at that moment (see projectMeta).
 const histDir = (rel) => path.join(HIST_ROOT, ...rel.split('/'));
 
 async function readLog(rel) {
@@ -251,7 +261,10 @@ async function snapshotFile(rel) {
   const st = await fsp.lstat(r.abs).catch(() => null);
   if (!st) {
     if (last && last.event !== 'delete') {
-      await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify({ ts: Date.now(), event: 'delete' }) + '\n');
+      const pm = await projectMeta(r.rel);
+      if (!pm.version && !pm.commit) Object.assign(pm, { version: last.version ?? null, commit: last.commit ?? null }); // project removed
+      const entry = { ts: Date.now(), event: 'delete', ...pm };
+      await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify(entry) + '\n');
     }
     return;
   }
@@ -262,10 +275,9 @@ async function snapshotFile(rel) {
   await fsp.mkdir(dir, { recursive: true });
   const blob = path.join(dir, `${rev}.md`);
   if (!await statOrNull(blob)) await atomicWrite(blob, buf);
-  const { meta } = splitFrontmatter(buf.toString('utf8'));
   const entry = {
     rev, ts: Math.max(Math.round(st.mtimeMs), (last?.ts ?? 0) + 1), event: last && last.event !== 'delete' ? 'update' : 'create',
-    size: buf.length, commit: meta.commit || null, version: meta.version || null,
+    size: buf.length, ...await projectMeta(r.rel),
   };
   await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify(entry) + '\n');
 }
@@ -362,19 +374,23 @@ function cmpVersion(a, b) {
   return 0;
 }
 
+// Like cmpVersion, but saves made before the project had a version sort first.
+const cmpStamp = (a, b) => (a == null ? (b == null ? 0 : -1) : b == null ? 1 : cmpVersion(a, b));
+
 /**
- * The save of a page that belongs to a release: the last save pinned to exactly that
- * version, else the last save of the newest earlier version (the page did not change for it).
+ * A page as it was for a project release: its last change while the project was at that
+ * version, else its last change in the newest earlier release (it did not change for this one).
+ * Returns null if that change was a delete, or the page did not exist yet.
  */
 function saveForVersion(log, want) {
   let best = null;
   for (const e of log) {
-    if (!e.rev || !e.version) continue;
+    if (!e.rev && e.event !== 'delete') continue;
     if (e.version === want) { best = e; continue; }
-    if (best?.version === want || cmpVersion(e.version, want) > 0) continue;
-    if (!best || cmpVersion(e.version, best.version) >= 0) best = e;
+    if (best?.version === want || (e.version != null && cmpVersion(e.version, want) > 0)) continue;
+    if (!best || cmpStamp(e.version, best.version) >= 0) best = e;
   }
-  return best;
+  return best?.rev ? best : null;
 }
 
 /** Page file a URL path points at: a folder means its README/index, a bare name means name.md. */
@@ -396,20 +412,16 @@ async function getVersionPage(rel, version) {
   const entry = saveForVersion(await readLog(file), version);
   if (!entry) return null;
   const src = await fsp.readFile(path.join(histDir(file), `${entry.rev}.md`), 'utf8').catch(() => null);
-  return src == null ? null : renderDoc(file, src, { rev: entry.rev, mtime: entry.ts, atVersion: version });
+  return src == null ? null : renderDoc(file, src, {
+    rev: entry.rev, mtime: entry.ts, atVersion: version, version: entry.version ?? null, commit: entry.commit ?? null,
+  });
 }
 
-/** Releases a project or page has docs for, newest first. */
-async function listVersions({ project, page }) {
-  let files;
-  if (page) {
-    const f = await pageFile(page);
-    files = f ? [f] : [];
-  } else {
-    const r = await resolveSafe(project);
-    if (!r?.rel || r.rel.includes('/')) return null;
-    files = await trackedFiles(histDir(r.rel), r.rel);
-  }
+/** Releases a project has docs for, newest first, with how many pages changed in each. */
+async function listVersions(project) {
+  const r = await resolveSafe(project);
+  if (!r?.rel || r.rel.includes('/')) return null;
+  const files = await trackedFiles(histDir(r.rel), r.rel);
   const seen = new Map();
   for (const f of files) {
     for (const e of await readLog(f)) {
@@ -437,7 +449,7 @@ async function getRevisionPage(rel, rev) {
   const hit = await readRevision(rel, rev);
   if (!hit) return null;
   const entry = (await readLog(hit.rel)).find((e) => e.rev === rev) || {};
-  return renderDoc(hit.rel, hit.src, { rev, mtime: entry.ts ?? null });
+  return renderDoc(hit.rel, hit.src, { rev, mtime: entry.ts ?? null, version: entry.version ?? null, commit: entry.commit ?? null });
 }
 
 async function search(q, project) {
@@ -666,8 +678,8 @@ const server = http.createServer(async (req, res) => {
       return h ? send(res, 200, h) : send(res, 400, { error: 'pass ?path=<page.md> or ?project=NAME' });
     }
     if (p === '/api/versions') {
-      const v = (q('path') || q('project')) && await listVersions({ page: q('path'), project: q('project') });
-      return v ? send(res, 200, v) : send(res, 400, { error: 'pass ?project=NAME or ?path=<page>' });
+      const v = q('project') && await listVersions(q('project'));
+      return v ? send(res, 200, v) : send(res, 400, { error: 'missing or invalid ?project=' });
     }
     if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
