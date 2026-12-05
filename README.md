@@ -1,5 +1,7 @@
 # docs-hub
 
+[![Caveman](https://img.shields.io/badge/written_with-caveman-orange?style=flat-square)](https://github.com/JuliusBrussee/caveman)
+
 Self-hosted, live-reloading markdown documentation server for multiple projects.
 
 - UI: http://localhost:3200
