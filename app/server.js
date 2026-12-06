@@ -1,24 +1,31 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { Marked } from 'marked';
 import { markedHighlight } from 'marked-highlight';
 import hljs from 'highlight.js';
 
-const DOCS = path.resolve(process.env.DOCS_DIR || '/docs');
+// Each project's docs live in its own git repo, under docs/ (configurable per project).
+// docs-hub keeps a bare clone of every repo listed in <DATA_DIR>/projects.json and serves
+// only the files under that docs folder: nothing else in the repo is ever readable.
+// Page history, old versions and per-release views all come from git.
+const DATA = path.resolve(process.env.DATA_DIR || '/data');
+const CONFIG = path.join(DATA, 'projects.json');
+const REPOS = path.join(DATA, 'repos');
 const PORT = Number(process.env.PORT) || 3000;
 const TOKEN = process.env.API_TOKEN || '';
-const POLL_MS = Number(process.env.POLL_INTERVAL_MS) || 0;
-const MAX_BODY = 10 * 1024 * 1024;
+const GIT_TOKEN = process.env.GIT_TOKEN || '';
+const GIT_TOKEN_HOST = process.env.GIT_TOKEN_HOST || 'github.com';
+const SYNC_MIN = process.env.SYNC_INTERVAL_MIN === undefined ? 15 : Number(process.env.SYNC_INTERVAL_MIN);
+const MAX_BODY = 1024 * 1024;
 const PUBLIC = path.join(import.meta.dirname, 'public');
 const MODULES = path.join(import.meta.dirname, 'node_modules');
 const HLJS_STYLES = path.join(MODULES, 'highlight.js/styles');
 const INDEX_NAMES = ['readme.md', 'index.md'];
-// Page history: every saved version of a .md file is kept under <docs>/.history (HISTORY=0 turns it off).
-let HISTORY = process.env.HISTORY !== '0';
-const REV_RE = /^[0-9a-f]{16}$/;
+const REV_RE = /^[0-9a-f]{7,40}$/;
+const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 const marked = new Marked(
   markedHighlight({
@@ -34,14 +41,13 @@ const marked = new Marked(
 
 const MIME = {
   '.md': 'text/markdown; charset=utf-8', '.markdown': 'text/markdown; charset=utf-8',
-  '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.html': 'text/html; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.pdf': 'application/pdf',
 };
 
-// Only these file types are served from or written to the docs folder.
+// Only these file types are served from a project's docs folder.
 const ALLOWED_EXT = new Set(['.md', '.markdown', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf']);
 
 const SECURITY_HEADERS = {
@@ -57,16 +63,11 @@ const SECURITY_HEADERS = {
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
-// Real path of the docs root, set at startup (DOCS itself may be a symlink or mount).
-let REAL_DOCS = DOCS;
-let HIST_ROOT = path.join(DOCS, '.history');
-
 // ---------- helpers ----------
 const hidden = (name) => name.startsWith('.') || name === 'node_modules';
 const isMd = (n) => /\.(md|markdown)$/i.test(n);
 const allowedFile = (n) => ALLOWED_EXT.has(path.extname(n).toLowerCase());
 const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const statOrNull = (p) => fsp.stat(p).catch(() => null);
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
   if (typeof body !== 'string' && !Buffer.isBuffer(body)) body = JSON.stringify(body);
@@ -78,24 +79,12 @@ function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-/**
- * Resolve a docs-relative path, refusing traversal, hidden segments and symlinks.
- * Every existing component is lstat'ed: a symlink anywhere on the path is refused,
- * so nothing outside the docs root can be read or written through a planted link.
- */
-async function resolveSafe(rel) {
+/** Split a public path "<project>/<page path>" into its project and a clean path inside the docs folder. */
+function splitPath(rel) {
   const parts = String(rel ?? '').replace(/\\/g, '/').split('/').filter(Boolean);
-  if (parts.some((p) => p === '..' || p === '.' || hidden(p) || p.includes('\0'))) return null;
-  const abs = path.join(REAL_DOCS, ...parts);
-  if (abs !== REAL_DOCS && !abs.startsWith(REAL_DOCS + path.sep)) return null;
-  let cur = REAL_DOCS;
-  for (const part of parts) {
-    cur = path.join(cur, part);
-    const st = await fsp.lstat(cur).catch(() => null);
-    if (!st) break; // the rest does not exist yet (fine for writes)
-    if (st.isSymbolicLink()) return null;
-  }
-  return { rel: parts.join('/'), abs };
+  if (!parts.length || parts.some((p) => p === '..' || p === '.' || hidden(p) || p.includes('\0'))) return null;
+  const project = projects.get(parts[0]);
+  return project ? { project, rest: parts.slice(1).join('/') } : null;
 }
 
 function splitFrontmatter(src) {
@@ -134,220 +123,6 @@ function cmpEntries(a, b) {
   return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-/** Tree of markdown files (dirs without markdown are omitted). With titles, file nodes carry their page title. */
-async function walk(absDir, relDir, titles = false) {
-  let entries;
-  try { entries = await fsp.readdir(absDir, { withFileTypes: true }); } catch { return []; }
-  const out = [];
-  for (const e of entries) {
-    if (hidden(e.name)) continue;
-    const rel = relDir ? `${relDir}/${e.name}` : e.name;
-    const abs = path.join(absDir, e.name);
-    if (e.isDirectory()) {
-      const children = await walk(abs, rel, titles);
-      if (children.length) out.push({ type: 'dir', name: e.name, path: rel, children });
-    } else if (e.isFile() && isMd(e.name)) {
-      const node = { type: 'file', name: e.name, path: rel };
-      if (titles) node.title = titleOf(await fsp.readFile(abs, 'utf8').catch(() => ''), e.name);
-      out.push(node);
-    }
-  }
-  return out.sort(cmpEntries);
-}
-
-const flat = (tree) => tree.flatMap((n) => (n.type === 'dir' ? flat(n.children) : [n.path]));
-
-async function findIndex(absDir) {
-  const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
-  for (const want of INDEX_NAMES) {
-    const hit = entries.find((e) => e.isFile() && e.name.toLowerCase() === want); // Dirent: symlinks are not files
-    if (hit) return path.join(absDir, hit.name);
-  }
-  return null;
-}
-
-// ---------- API logic ----------
-async function listProjects() {
-  const entries = await fsp.readdir(REAL_DOCS, { withFileTypes: true }).catch(() => []);
-  const projects = [];
-  for (const e of entries) {
-    if (!e.isDirectory() || hidden(e.name)) continue;
-    const abs = path.join(REAL_DOCS, e.name);
-    const files = flat(await walk(abs, e.name));
-    let updated = (await statOrNull(abs))?.mtimeMs ?? 0;
-    for (const f of files) {
-      const st = await statOrNull(path.join(REAL_DOCS, f));
-      if (st && st.mtimeMs > updated) updated = st.mtimeMs;
-    }
-    let title = e.name, description = '', version = null, commit = null;
-    const idx = await findIndex(abs);
-    if (idx) {
-      const src = await fsp.readFile(idx, 'utf8').catch(() => '');
-      const { meta, body } = splitFrontmatter(src);
-      title = titleOf(src, e.name);
-      description = meta.description || firstParagraph(body);
-      version = meta.version || null; commit = meta.commit || null;
-    }
-    projects.push({ name: e.name, title, description, pages: files.length, updated, version, commit });
-  }
-  return projects.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-}
-
-async function getPage(rel) {
-  const r = await resolveSafe(rel);
-  if (!r || !r.rel) return null;
-  let { abs, rel: relp } = r;
-  let st = await statOrNull(abs);
-  if (!st && !isMd(abs)) {
-    const r2 = await resolveSafe(relp + '.md');
-    st = r2 && await statOrNull(r2.abs);
-    if (st) { abs = r2.abs; relp = r2.rel; }
-  }
-  if (!st) return null;
-
-  if (st.isDirectory()) {
-    const idx = await findIndex(abs);
-    if (!idx) {
-      const tree = await walk(abs, relp);
-      const lines = [`# ${escHtml(path.basename(abs))}`, ''];
-      for (const n of tree) {
-        const label = n.type === 'dir' ? `${n.name}/` : n.name.replace(/\.(md|markdown)$/i, '');
-        lines.push(`- [${escHtml(label).replace(/[[\]]/g, '\\$&')}](${encodeURIComponent(n.name)}${n.type === 'dir' ? '/' : ''})`);
-      }
-      if (!tree.length) lines.push('_No pages yet._');
-      return { path: relp + '/', title: path.basename(abs), html: marked.parse(lines.join('\n')), generated: true, mtime: st.mtimeMs };
-    }
-    abs = idx;
-    relp = `${relp}/${path.basename(idx)}`;
-    st = await fsp.stat(idx);
-  }
-  if (!st.isFile() || !isMd(abs)) return null;
-  const src = await fsp.readFile(abs, 'utf8');
-  return renderDoc(relp, src, { mtime: st.mtimeMs, ...await projectMeta(relp) });
-}
-
-function renderDoc(relp, src, extra) {
-  const { body } = splitFrontmatter(src);
-  return { path: relp, title: titleOf(src, path.basename(relp)), html: marked.parse(body), commit: null, version: null, ...extra };
-}
-
-/**
- * The release a whole project documents: `version:` and `commit:` in the frontmatter
- * of its top-level README.md (or index.md). Takes the project name or any path inside it.
- */
-async function projectMeta(rel) {
-  const r = await resolveSafe(String(rel).split('/')[0]);
-  const idx = r?.rel && await findIndex(r.abs);
-  if (!idx) return { commit: null, version: null };
-  const { meta } = splitFrontmatter(await fsp.readFile(idx, 'utf8').catch(() => ''));
-  return { commit: meta.commit || null, version: meta.version || null };
-}
-
-// ---------- history ----------
-// Layout: .history/<project>/<path>.md/log.jsonl (one JSON line per change)
-//         .history/<project>/<path>.md/<rev>.md  (content, rev = first 16 hex of its sha256)
-// Each save is stamped with the project's version and commit at that moment (see projectMeta).
-const histDir = (rel) => path.join(HIST_ROOT, ...rel.split('/'));
-
-async function readLog(rel) {
-  const src = await fsp.readFile(path.join(histDir(rel), 'log.jsonl'), 'utf8').catch(() => '');
-  return src.split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
-}
-
-async function snapshotFile(rel) {
-  const r = await resolveSafe(rel);
-  if (!r?.rel?.includes('/') || !isMd(r.rel)) return; // only pages inside a project
-  const log = await readLog(r.rel);
-  const last = log.at(-1);
-  const dir = histDir(r.rel);
-  const st = await fsp.lstat(r.abs).catch(() => null);
-  if (!st) {
-    if (last && last.event !== 'delete') {
-      const pm = await projectMeta(r.rel);
-      if (!pm.version && !pm.commit) Object.assign(pm, { version: last.version ?? null, commit: last.commit ?? null }); // project removed
-      const entry = { ts: Date.now(), event: 'delete', ...pm };
-      await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify(entry) + '\n');
-    }
-    return;
-  }
-  if (!st.isFile()) return;
-  const buf = await fsp.readFile(r.abs);
-  const rev = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-  if (last?.rev === rev && last.event !== 'delete') return; // unchanged
-  await fsp.mkdir(dir, { recursive: true });
-  const blob = path.join(dir, `${rev}.md`);
-  if (!await statOrNull(blob)) await atomicWrite(blob, buf);
-  const entry = {
-    rev, ts: Math.max(Math.round(st.mtimeMs), (last?.ts ?? 0) + 1), event: last && last.event !== 'delete' ? 'update' : 'create',
-    size: buf.length, ...await projectMeta(r.rel),
-  };
-  await fsp.appendFile(path.join(dir, 'log.jsonl'), JSON.stringify(entry) + '\n');
-}
-
-// One queue per file, so two snapshots of the same page never interleave.
-const histQueue = new Map();
-function recordFile(rel) {
-  const next = (histQueue.get(rel) || Promise.resolve())
-    .then(() => snapshotFile(rel))
-    .catch((e) => console.error(`history: ${rel}:`, e.message));
-  histQueue.set(rel, next);
-  next.then(() => { if (histQueue.get(rel) === next) histQueue.delete(rel); });
-  return next;
-}
-
-/** Pages with a history log under .history/<relDir>. */
-async function trackedFiles(absDir, relDir, out = []) {
-  for (const e of await fsp.readdir(absDir, { withFileTypes: true }).catch(() => [])) {
-    if (!e.isDirectory()) continue;
-    const rel = relDir ? `${relDir}/${e.name}` : e.name;
-    const abs = path.join(absDir, e.name);
-    if (isMd(e.name) && await statOrNull(path.join(abs, 'log.jsonl'))) out.push(rel);
-    await trackedFiles(abs, rel, out);
-  }
-  return out;
-}
-
-/** Bring the history of every page under a folder in line with the files on disk. */
-async function reconcile(prefix = '') {
-  const r = prefix ? await resolveSafe(prefix) : { rel: '', abs: REAL_DOCS };
-  if (!r) return;
-  const live = flat(await walk(r.abs, r.rel));
-  const tracked = await trackedFiles(r.rel ? histDir(r.rel) : HIST_ROOT, r.rel);
-  await Promise.all([...new Set([...live, ...tracked])].map(recordFile));
-}
-
-const histTimers = new Map();
-function scheduleHistory(rel) {
-  if (!HISTORY) return;
-  if (!isMd(rel) && allowedFile(rel)) return; // images and PDFs are not versioned
-  clearTimeout(histTimers.get(rel));
-  histTimers.set(rel, setTimeout(() => {
-    histTimers.delete(rel);
-    // Anything that is not a page may be a folder that was created, moved or removed.
-    (isMd(rel) ? recordFile(rel) : reconcile(rel)).catch((e) => console.error('history:', e.message));
-  }, 300));
-}
-
-async function pageHistory(rel) {
-  const r = await resolveSafe(rel);
-  if (!r?.rel || !isMd(r.rel)) return null;
-  return { path: r.rel, versions: (await readLog(r.rel)).reverse() };
-}
-
-async function projectHistory(project, { commit, version, limit = 200 }) {
-  const r = await resolveSafe(project);
-  if (!r?.rel || r.rel.includes('/')) return null;
-  const out = [];
-  for (const f of await trackedFiles(histDir(r.rel), r.rel)) {
-    for (const e of await readLog(f)) {
-      if (commit && !(e.commit || '').startsWith(commit)) continue;
-      if (version && e.version !== version) continue;
-      out.push({ path: f, ...e });
-    }
-  }
-  return out.sort((a, b) => b.ts - a.ts).slice(0, limit);
-}
-
 /** Order release strings like 1.2.10 > 1.2.9 > 1.2.0-rc.1; a leading "v" is ignored. */
 function cmpVersion(a, b) {
   const parse = (v) => {
@@ -376,187 +151,477 @@ function cmpVersion(a, b) {
   return 0;
 }
 
-// Like cmpVersion, but saves made before the project had a version sort first.
-const cmpStamp = (a, b) => (a == null ? (b == null ? 0 : -1) : b == null ? 1 : cmpVersion(a, b));
+// ---------- git ----------
+// Git runs with no user or system config, never prompts, and never sees the server's tokens.
+const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|SECRET/i.test(k)));
+Object.assign(GIT_ENV, {
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', HOME: '/tmp', LC_ALL: 'C',
+});
 
-/**
- * A page as it was for a project release: its last change while the project was at that
- * version, else its last change in the newest earlier release (it did not change for this one).
- * Returns null if that change was a delete, or the page did not exist yet.
- */
-function saveForVersion(log, want) {
-  let best = null;
-  for (const e of log) {
-    if (!e.rev && e.event !== 'delete') continue;
-    if (e.version === want) { best = e; continue; }
-    if (best?.version === want || (e.version != null && cmpVersion(e.version, want) > 0)) continue;
-    if (!best || cmpStamp(e.version, best.version) >= 0) best = e;
-  }
-  return best?.rev ? best : null;
-}
-
-/** Page file a URL path points at: a folder means its README/index, a bare name means name.md. */
-async function pageFile(rel) {
-  const r = await resolveSafe(rel);
-  if (!r?.rel) return null;
-  const st = await statOrNull(r.abs);
-  if (st?.isDirectory()) {
-    const idx = await findIndex(r.abs);
-    return idx ? `${r.rel}/${path.basename(idx)}` : null;
-  }
-  if (isMd(r.rel)) return r.rel;
-  return (await resolveSafe(r.rel + '.md'))?.rel ?? null;
-}
-
-async function getVersionPage(rel, version) {
-  const file = await pageFile(rel);
-  if (!file) return null;
-  const entry = saveForVersion(await readLog(file), version);
-  if (!entry) return null;
-  const src = await fsp.readFile(path.join(histDir(file), `${entry.rev}.md`), 'utf8').catch(() => null);
-  return src == null ? null : renderDoc(file, src, {
-    rev: entry.rev, mtime: entry.ts, atVersion: version, version: entry.version ?? null, commit: entry.commit ?? null,
+function git(gitDir, args, { buffer = false, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile('git', ['-c', 'core.quotePath=false', '--git-dir', gitDir, ...args], {
+      env: GIT_ENV, encoding: buffer ? 'buffer' : 'utf8', maxBuffer: 256 * 1024 * 1024,
+    }, (err, stdout, stderr) => (err ? reject(Object.assign(err, { stderr: String(stderr) })) : resolve(stdout)));
+    if (input !== undefined) child.stdin.end(input);
   });
 }
 
-/** Releases a project has docs for, newest first, with how many pages changed in each. */
-async function listVersions(project) {
-  const r = await resolveSafe(project);
-  if (!r?.rel || r.rel.includes('/')) return null;
-  const files = await trackedFiles(histDir(r.rel), r.rel);
-  const seen = new Map();
-  for (const f of files) {
-    for (const e of await readLog(f)) {
-      if (!e.rev || !e.version) continue;
-      const v = seen.get(e.version) || { version: e.version, pages: new Set(), updated: 0 };
-      v.pages.add(f);
-      v.updated = Math.max(v.updated, e.ts);
-      seen.set(e.version, v);
+/** Auth for fetching private repos: an HTTP header sent only to GIT_TOKEN_HOST, never stored in the clone. */
+function authArgs(url) {
+  if (!GIT_TOKEN) return [];
+  let host;
+  try { host = new URL(url).host; } catch { return []; }
+  if (host !== GIT_TOKEN_HOST) return [];
+  const basic = Buffer.from(`x-access-token:${GIT_TOKEN}`).toString('base64');
+  return ['-c', `http.https://${host}/.extraHeader=Authorization: Basic ${basic}`];
+}
+
+/** Read many blobs in one git call. Returns Map sha -> Buffer. */
+async function readBlobs(gitDir, shas) {
+  const out = new Map();
+  const want = [...new Set(shas)];
+  if (!want.length) return out;
+  const buf = await git(gitDir, ['cat-file', '--batch'], { buffer: true, input: want.join('\n') + '\n' });
+  let i = 0;
+  while (i < buf.length) {
+    const nl = buf.indexOf(10, i);
+    const [sha, type, size] = buf.subarray(i, nl).toString().split(' ');
+    if (type === 'missing' || size === undefined) { i = nl + 1; continue; }
+    const n = Number(size);
+    out.set(sha, buf.subarray(nl + 1, nl + 1 + n));
+    i = nl + 1 + n + 1;
+  }
+  return out;
+}
+
+/** Files under the docs folder at a commit: Map "<path inside docs>" -> blob sha. Symlinks and submodules are skipped. */
+async function docsTree(p, ref) {
+  const out = await git(p.gitDir, ['ls-tree', '-r', '-z', '--full-tree', ref, '--', `${p.dir}/`]);
+  const files = new Map();
+  for (const rec of out.split('\0')) {
+    const m = /^(\d+) blob ([0-9a-f]+)\t(.+)$/s.exec(rec);
+    if (!m || (m[1] !== '100644' && m[1] !== '100755')) continue;
+    const rest = m[3].slice(p.dir.length + 1);
+    if (!rest || rest.split('/').some(hidden) || !allowedFile(rest)) continue;
+    files.set(rest, m[2]);
+  }
+  return files;
+}
+
+// ---------- projects ----------
+/** name -> { name, repo, branch, dir, gitDir, head, files, md, log, tags, ... } */
+const projects = new Map();
+
+async function readConfig() {
+  const raw = JSON.parse(await fsp.readFile(CONFIG, 'utf8'));
+  const list = Array.isArray(raw) ? raw : raw.projects;
+  if (!Array.isArray(list)) throw new Error('projects.json: expected a list of projects');
+  const out = [];
+  for (const e of list) {
+    const dir = String(e.dir ?? 'docs').replace(/^\/+|\/+$/g, '');
+    if (!NAME_RE.test(e.name || '') || typeof e.repo !== 'string' || !e.repo
+      || !dir || dir.split('/').some((s) => s === '..' || s === '.' || !s)) {
+      console.error('projects.json: skipping invalid entry', JSON.stringify(e.name ?? null));
+      continue;
     }
+    out.push({ name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir });
+  }
+  return out;
+}
+
+/** Bring the in-memory project list in line with projects.json. */
+async function loadConfig() {
+  let list;
+  try { list = await readConfig(); } catch (e) {
+    if (e.code !== 'ENOENT') console.error('config:', e.message);
+    list = [];
+  }
+  const names = new Set(list.map((c) => c.name));
+  for (const name of projects.keys()) if (!names.has(name)) projects.delete(name);
+  for (const c of list) {
+    const cur = projects.get(c.name);
+    if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) continue;
+    const p = { ...c, gitDir: path.join(REPOS, `${c.name}.git`), head: null, files: new Map(), md: new Map(),
+      byPath: new Map(), entries: [], tags: [], version: null, updated: 0, queue: Promise.resolve() };
+    projects.set(c.name, p);
+    await loadIndex(p).catch(() => {}); // a repo cloned on an earlier run is served right away
+  }
+}
+
+/** Read everything the server needs from a project's clone at its branch head. */
+async function loadIndex(p) {
+  const ref = `refs/heads/${p.branch}`;
+  const head = (await git(p.gitDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).catch(() => '')).trim();
+  if (!head) return;
+
+  const files = await docsTree(p, head);
+  const blobs = await readBlobs(p.gitDir, [...files].filter(([f]) => isMd(f)).map(([, sha]) => sha));
+  const md = new Map();
+  for (const [f, sha] of files) if (isMd(f)) md.set(f, blobs.get(sha)?.toString('utf8') ?? '');
+
+  // Release tags (v1.2.3 or 1.2.3) on this branch, oldest first. Each commit belongs to the first release that contains it.
+  const tagOut = await git(p.gitDir, ['for-each-ref', '--format=%(refname:short)%09%(*objectname)%09%(objectname)', 'refs/tags']);
+  let tags = [];
+  for (const line of tagOut.split('\n').filter(Boolean)) {
+    const [name, peeled, obj] = line.split('\t');
+    if (!/^v?\d+(\.\d+)*(-[0-9A-Za-z.-]+)?$/.test(name)) continue;
+    const sha = peeled || obj;
+    const onBranch = await git(p.gitDir, ['merge-base', '--is-ancestor', sha, head]).then(() => true, () => false);
+    if (onBranch) tags.push({ name, version: name.replace(/^v/i, ''), sha });
+  }
+  tags.sort((a, b) => cmpVersion(a.version, b.version));
+  const commitVersion = new Map();
+  for (let i = 0; i < tags.length; i++) {
+    const args = ['rev-list', tags[i].sha, ...(i ? [`^${tags[i - 1].sha}`] : [])];
+    for (const c of (await git(p.gitDir, args)).split('\n').filter(Boolean)) {
+      if (!commitVersion.has(c)) commitVersion.set(c, tags[i].version);
+    }
+  }
+
+  // Every change to a page under the docs folder, newest first.
+  const log = await git(p.gitDir, ['log', '--no-renames', '--name-status', '--format=@@%H %ct', head, '--', `${p.dir}/`]);
+  const byPath = new Map();
+  const entries = [];
+  let commit = null, ts = 0;
+  for (const line of log.split('\n')) {
+    if (line.startsWith('@@')) { [commit, ts] = line.slice(2).split(' '); ts = Number(ts) * 1000; continue; }
+    const m = /^([AMD])\t(.+)$/.exec(line);
+    if (!m || !commit) continue;
+    const rest = m[2].slice(p.dir.length + 1);
+    if (!isMd(rest) || rest.split('/').some(hidden)) continue;
+    const e = {
+      rev: m[1] === 'D' ? null : commit, ts, event: { A: 'create', M: 'update', D: 'delete' }[m[1]],
+      version: commitVersion.get(commit) ?? null, commit,
+    };
+    if (!byPath.has(rest)) byPath.set(rest, []);
+    byPath.get(rest).push(e);
+    entries.push({ path: `${p.name}/${rest}`, ...e });
+  }
+  const headTs = Number((await git(p.gitDir, ['show', '-s', '--format=%ct', head])).trim()) * 1000;
+
+  Object.assign(p, {
+    head, files, md, byPath, entries, tags, commitVersion,
+    version: tags.at(-1)?.version ?? null, updated: entries[0]?.ts ?? headTs, tagTrees: new Map(),
+  });
+}
+
+/** Fetch a project's branch and tags, then reload it. Calls for one project run one at a time. */
+function syncProject(p) {
+  const run = p.queue.then(async () => {
+    await fsp.mkdir(REPOS, { recursive: true });
+    if (!await fsp.stat(path.join(p.gitDir, 'HEAD')).catch(() => null)) {
+      await git(p.gitDir, ['init', '--quiet', '--bare']);
+    }
+    const before = p.head;
+    const oldFiles = p.files;
+    await git(p.gitDir, [...authArgs(p.repo), 'fetch', '--quiet', '--prune', '--no-tags', '--force', p.repo,
+      `+refs/heads/${p.branch}:refs/heads/${p.branch}`, '+refs/tags/*:refs/tags/*']);
+    await loadIndex(p);
+    if (before !== p.head) {
+      const changed = new Set();
+      for (const f of new Set([...oldFiles.keys(), ...p.files.keys()])) {
+        if (oldFiles.get(f) !== p.files.get(f)) changed.add(`${p.name}/${f}`);
+      }
+      notify([...changed]);
+      return { project: p.name, commit: p.head, changed: changed.size };
+    }
+    return { project: p.name, commit: p.head, changed: 0 };
+  });
+  p.queue = run.catch(() => {});
+  return run;
+}
+
+async function syncAll(names) {
+  await loadConfig();
+  const list = names ? names.map((n) => projects.get(n)).filter(Boolean) : [...projects.values()];
+  return Promise.all(list.map((p) => syncProject(p).catch((e) => {
+    console.error(`sync ${p.name}:`, (e.stderr || e.message).trim());
+    return { project: p.name, error: 'sync failed' };
+  })));
+}
+
+// ---------- pages ----------
+const pageCount = (p) => [...p.files.keys()].filter(isMd).length;
+
+/** Nested tree of a project's pages (folders without pages are left out). */
+function buildTree(p, prefix = '', titles = false) {
+  const root = [];
+  const dirs = new Map([['', root]]);
+  for (const f of [...p.files.keys()].filter(isMd)) {
+    if (prefix && !f.startsWith(prefix + '/')) continue;
+    const parts = f.split('/');
+    let parent = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const key = parts.slice(0, i + 1).join('/');
+      if (!dirs.has(key)) {
+        const node = { type: 'dir', name: parts[i], path: `${p.name}/${key}`, children: [] };
+        parent.push(node);
+        dirs.set(key, node.children);
+      }
+      parent = dirs.get(key);
+    }
+    const node = { type: 'file', name: parts.at(-1), path: `${p.name}/${f}` };
+    if (titles) node.title = titleOf(p.md.get(f) ?? '', node.name);
+    parent.push(node);
+  }
+  const sortAll = (nodes) => { nodes.sort(cmpEntries); for (const n of nodes) if (n.children) sortAll(n.children); return nodes; };
+  let tree = sortAll(root);
+  if (prefix) for (const seg of prefix.split('/')) tree = tree.find((n) => n.type === 'dir' && n.name === seg)?.children ?? [];
+  return tree;
+}
+
+const isDir = (files, rest) => !rest || [...files.keys()].some((f) => f.startsWith(rest + '/'));
+const findIndex = (files, rest) => {
+  for (const want of INDEX_NAMES) {
+    const hit = [...files.keys()].find((f) => {
+      const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '';
+      return dir === rest && f.slice(dir ? dir.length + 1 : 0).toLowerCase() === want;
+    });
+    if (hit) return hit;
+  }
+  return null;
+};
+
+/**
+ * The page file a path points at, in a given file set: a folder means its README/index,
+ * a bare name means name.md. `known` lists files that once existed (for deleted pages' history).
+ */
+function pageFile(files, rest, known = new Map()) {
+  if (isDir(files, rest)) return findIndex(files, rest);
+  if (isMd(rest)) return files.has(rest) || known.has(rest) ? rest : null;
+  return files.has(rest + '.md') || known.has(rest + '.md') ? rest + '.md' : null;
+}
+
+function lastChange(p, rest) {
+  return p.byPath.get(rest)?.find((e) => e.rev) ?? null;
+}
+
+function listProjects() {
+  return [...projects.values()].filter((p) => p.head).map((p) => {
+    const idx = findIndex(p.files, '');
+    const src = idx ? p.md.get(idx) ?? '' : '';
+    const { meta, body } = splitFrontmatter(src);
+    return {
+      name: p.name, title: idx ? titleOf(src, p.name) : p.name, description: meta.description || firstParagraph(body),
+      pages: pageCount(p), updated: p.updated, version: p.version, commit: p.head,
+    };
+  }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+}
+
+function renderDoc(relp, src, extra) {
+  const { body } = splitFrontmatter(src);
+  return { path: relp, title: titleOf(src, path.basename(relp)), html: marked.parse(body), commit: null, version: null, ...extra };
+}
+
+function getPage(rel) {
+  const s = splitPath(rel);
+  if (!s?.project.head) return null;
+  const { project: p, rest } = s;
+  if (isDir(p.files, rest) && !findIndex(p.files, rest)) {
+    const label = rest ? rest.split('/').at(-1) : p.name;
+    const lines = [`# ${escHtml(label)}`, ''];
+    for (const n of buildTree(p, rest)) {
+      const name = n.type === 'dir' ? `${n.name}/` : n.name.replace(/\.(md|markdown)$/i, '');
+      lines.push(`- [${escHtml(name).replace(/[[\]]/g, '\\$&')}](${encodeURIComponent(n.name)}${n.type === 'dir' ? '/' : ''})`);
+    }
+    if (lines.length === 2) lines.push('_No pages yet._');
+    return { path: `${p.name}/${rest ? rest + '/' : ''}`, title: label, html: marked.parse(lines.join('\n')), generated: true, mtime: p.updated };
+  }
+  const file = pageFile(p.files, rest);
+  if (!file || !p.md.has(file)) return null;
+  const last = lastChange(p, file);
+  return renderDoc(`${p.name}/${file}`, p.md.get(file), {
+    mtime: last?.ts ?? p.updated, commit: last?.commit ?? p.head, version: last?.version ?? null,
+  });
+}
+
+/** A page's content at one commit that changed it (from its history). */
+async function readRevision(rel, rev) {
+  if (!REV_RE.test(rev || '')) return null;
+  const s = splitPath(rel);
+  if (!s?.project.head) return null;
+  const { project: p, rest } = s;
+  const file = pageFile(p.files, rest, p.byPath);
+  const entry = file && p.byPath.get(file)?.find((e) => e.rev?.startsWith(rev));
+  if (!entry) return null;
+  const sha = (await git(p.gitDir, ['rev-parse', '--verify', '--quiet', `${entry.rev}:${p.dir}/${file}`]).catch(() => '')).trim();
+  const blob = sha && (await readBlobs(p.gitDir, [sha])).get(sha);
+  return blob ? { p, file, entry, src: blob.toString('utf8') } : null;
+}
+
+async function getRevisionPage(rel, rev) {
+  const hit = await readRevision(rel, rev);
+  if (!hit) return null;
+  const { p, file, entry, src } = hit;
+  return renderDoc(`${p.name}/${file}`, src, { rev: entry.rev, mtime: entry.ts, version: entry.version, commit: entry.commit });
+}
+
+/** A page as it was in a release: the file at that tag, plus the change it last had up to then. */
+async function readAtVersion(rel, want) {
+  const s = splitPath(rel);
+  if (!s?.project.head) return null;
+  const { project: p, rest } = s;
+  const tag = p.tags.find((t) => t.version === String(want).replace(/^v/i, ''));
+  if (!tag) return null;
+  if (!p.tagTrees.has(tag.sha)) p.tagTrees.set(tag.sha, await docsTree(p, tag.sha));
+  const files = p.tagTrees.get(tag.sha);
+  const file = pageFile(files, rest);
+  if (!file || !isMd(file) || !files.has(file)) return null;
+  const sha = files.get(file);
+  const blob = (await readBlobs(p.gitDir, [sha])).get(sha);
+  const entry = p.byPath.get(file)?.find((e) => e.version && cmpVersion(e.version, tag.version) <= 0) ?? null;
+  return blob ? { p, file, entry, tag, src: blob.toString('utf8') } : null;
+}
+
+async function getVersionPage(rel, want) {
+  const hit = await readAtVersion(rel, want);
+  if (!hit) return null;
+  const { p, file, entry, tag, src } = hit;
+  return renderDoc(`${p.name}/${file}`, src, {
+    rev: entry?.rev ?? null, mtime: entry?.ts ?? null, atVersion: tag.version, version: entry?.version ?? null, commit: entry?.commit ?? null,
+  });
+}
+
+function pageHistory(rel) {
+  const s = splitPath(rel);
+  if (!s?.project.head || !isMd(s.rest)) return null;
+  return { path: `${s.project.name}/${s.rest}`, versions: s.project.byPath.get(s.rest) ?? [] };
+}
+
+function projectHistory(name, { commit, version, limit = 200 }) {
+  const p = projects.get(name);
+  if (!p) return null;
+  return p.entries.filter((e) => (!commit || e.commit.startsWith(commit)) && (!version || e.version === version)).slice(0, limit);
+}
+
+/** Releases a project has docs for, newest first, with how many pages changed in each. */
+function listVersions(name) {
+  const p = projects.get(name);
+  if (!p) return null;
+  const seen = new Map();
+  for (const e of p.entries) {
+    if (!e.version) continue;
+    const v = seen.get(e.version) || { version: e.version, pages: new Set(), updated: 0 };
+    v.pages.add(e.path);
+    v.updated = Math.max(v.updated, e.ts);
+    seen.set(e.version, v);
   }
   return [...seen.values()]
     .map((v) => ({ version: v.version, pages: v.pages.size, updated: v.updated }))
     .sort((a, b) => cmpVersion(b.version, a.version));
 }
 
-async function readRevision(rel, rev) {
-  if (!REV_RE.test(rev || '')) return null;
-  const r = await resolveSafe(rel);
-  if (!r?.rel || !isMd(r.rel)) return null;
-  const src = await fsp.readFile(path.join(histDir(r.rel), `${rev}.md`), 'utf8').catch(() => null);
-  return src == null ? null : { rel: r.rel, src };
-}
-
-async function getRevisionPage(rel, rev) {
-  const hit = await readRevision(rel, rev);
-  if (!hit) return null;
-  const entry = (await readLog(hit.rel)).find((e) => e.rev === rev) || {};
-  return renderDoc(hit.rel, hit.src, { rev, mtime: entry.ts ?? null, version: entry.version ?? null, commit: entry.commit ?? null });
-}
-
-async function search(q, project) {
+function search(q, project) {
   q = q.trim().toLowerCase();
   if (!q) return [];
-  const base = project ? await resolveSafe(project) : { rel: '', abs: REAL_DOCS };
-  if (!base) return [];
   const results = [];
-  for (const f of flat(await walk(base.abs, base.rel))) {
-    const src = await fsp.readFile(path.join(REAL_DOCS, f), 'utf8').catch(() => '');
-    const lower = src.toLowerCase();
-    const title = titleOf(src, path.basename(f));
-    const first = lower.indexOf(q);
-    const inTitle = title.toLowerCase().includes(q) || f.toLowerCase().includes(q);
-    if (first < 0 && !inTitle) continue;
-    let count = 0;
-    for (let i = first; i >= 0; i = lower.indexOf(q, i + q.length)) count++;
-    const snippet = first >= 0
-      ? (first > 80 ? '…' : '') + src.slice(Math.max(0, first - 80), first + q.length + 140).replace(/\s+/g, ' ') + '…'
-      : '';
-    results.push({ path: f, title, snippet, count, score: (inTitle ? 100 : 0) + count });
+  for (const p of projects.values()) {
+    if (project && p.name !== project) continue;
+    for (const [f, src] of p.md) {
+      const rel = `${p.name}/${f}`;
+      const lower = src.toLowerCase();
+      const title = titleOf(src, path.basename(f));
+      const first = lower.indexOf(q);
+      const inTitle = title.toLowerCase().includes(q) || rel.toLowerCase().includes(q);
+      if (first < 0 && !inTitle) continue;
+      let count = 0;
+      for (let i = first; i >= 0; i = lower.indexOf(q, i + q.length)) count++;
+      const snippet = first >= 0
+        ? (first > 80 ? '…' : '') + src.slice(Math.max(0, first - 80), first + q.length + 140).replace(/\s+/g, ' ') + '…'
+        : '';
+      results.push({ path: rel, title, snippet, count, score: (inTitle ? 100 : 0) + count });
+    }
   }
   return results.sort((a, b) => b.score - a.score).slice(0, 50);
 }
 
+// ---------- serving ----------
 async function readBody(req) {
   const chunks = [];
   let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > MAX_BODY) throw httpError(413, 'body too large (max 10 MB)');
+    if (size > MAX_BODY) throw httpError(413, 'body too large');
     chunks.push(c);
   }
   return Buffer.concat(chunks);
 }
 
-async function atomicWrite(abs, buf) {
-  await fsp.mkdir(path.dirname(abs), { recursive: true });
-  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${process.pid}.${Date.now()}.tmp`);
-  await fsp.writeFile(tmp, buf);
-  await fsp.rename(tmp, abs);
+const safeEqual = (a, b) => {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
+/** Bearer API_TOKEN, or a GitHub webhook signed with API_TOKEN as its secret. Fails closed with no token. */
+function authorized(req, body) {
+  if (!TOKEN) return false;
+  if (safeEqual(req.headers.authorization || '', `Bearer ${TOKEN}`)) return true;
+  const sig = req.headers['x-hub-signature-256'];
+  return !!sig && safeEqual(sig, 'sha256=' + crypto.createHmac('sha256', TOKEN).update(body).digest('hex'));
 }
 
-// Fail closed: with no API_TOKEN configured, the API is read-only.
-function authorized(req) {
-  if (!TOKEN) return false;
-  const got = Buffer.from(String(req.headers.authorization || ''));
-  const want = Buffer.from(`Bearer ${TOKEN}`);
-  return got.length === want.length && crypto.timingSafeEqual(got, want);
+async function handleSync(req, res, url) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'use POST' });
+  const body = await readBody(req);
+  if (!TOKEN) return send(res, 403, { error: 'sync disabled: server has no API_TOKEN configured' });
+  if (!authorized(req, body)) return send(res, 401, { error: 'unauthorized: send Authorization: Bearer <API_TOKEN> or a signed GitHub webhook' });
+  if (req.headers['x-github-event'] === 'ping') return send(res, 200, { ok: true, pong: true });
+
+  await loadConfig();
+  let names = url.searchParams.get('project') ? [url.searchParams.get('project')] : null;
+  if (!names && req.headers['x-github-event']) {
+    // A webhook with no ?project=: sync the projects whose repo it came from.
+    let full = '';
+    try { full = JSON.parse(body.toString('utf8')).repository?.full_name || ''; } catch { /* not JSON */ }
+    const hits = [...projects.values()].filter((p) => full && p.repo.replace(/\.git$/, '').toLowerCase().endsWith('/' + full.toLowerCase()));
+    if (!hits.length) return send(res, 404, { error: 'no project uses this repository' });
+    names = hits.map((p) => p.name);
+  }
+  if (names && !names.every((n) => projects.has(n))) return send(res, 404, { error: 'unknown project' });
+  const results = await syncAll(names);
+  return send(res, results.some((r) => r.error) ? 502 : 200, { ok: !results.some((r) => r.error), synced: results });
 }
 
 async function handleRaw(req, res, rel, url) {
-  const r = await resolveSafe(rel);
-  if (!r || !r.rel) return send(res, 400, { error: 'invalid path' });
-  if (req.method === 'GET' || req.method === 'HEAD') {
-    if (!isMd(r.abs)) return send(res, 404, { error: 'not found' });
-    const version = url.searchParams.get('version');
-    if (version != null) {
-      const entry = saveForVersion(await readLog(r.rel), version);
-      const hit = entry && await readRevision(r.rel, entry.rev);
-      return hit ? send(res, 200, hit.src, MIME['.md']) : send(res, 404, { error: `no save for version ${version}` });
-    }
-    const rev = url.searchParams.get('rev');
-    if (rev == null) return serveFile(res, r.abs, MIME['.md']);
-    const hit = await readRevision(r.rel, rev);
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return send(res, 405, { error: 'read-only: docs live in each project repo under docs/; commit changes there' });
+  }
+  const s = splitPath(rel);
+  if (!s?.project.head || !isMd(s.rest)) return send(res, 404, { error: 'not found' });
+  const version = url.searchParams.get('version');
+  if (version != null) {
+    const hit = await readAtVersion(rel, version);
+    return hit ? send(res, 200, hit.src, MIME['.md']) : send(res, 404, { error: `no page for version ${version}` });
+  }
+  const rev = url.searchParams.get('rev');
+  if (rev != null) {
+    const hit = await readRevision(rel, rev);
     return hit ? send(res, 200, hit.src, MIME['.md']) : send(res, 404, { error: 'revision not found' });
   }
-  if (req.method !== 'PUT' && req.method !== 'DELETE') return send(res, 405, { error: 'use GET, PUT or DELETE' });
-  if (!TOKEN) return send(res, 403, { error: 'writes disabled: server has no API_TOKEN configured' });
-  if (!authorized(req)) return send(res, 401, { error: 'unauthorized: send Authorization: Bearer <API_TOKEN>' });
+  return s.project.md.has(s.rest) ? send(res, 200, s.project.md.get(s.rest), MIME['.md']) : send(res, 404, { error: 'not found' });
+}
 
-  const st = await statOrNull(r.abs);
-  if (req.method === 'DELETE') {
-    if (!st) return send(res, 404, { error: 'not found' });
-    if (st.isDirectory()) {
-      if (url.searchParams.get('recursive') !== '1') return send(res, 409, { error: 'is a directory; pass ?recursive=1' });
-      await fsp.rm(r.abs, { recursive: true });
-      if (HISTORY) await reconcile(r.rel);
-    } else {
-      await fsp.unlink(r.abs);
-      if (HISTORY) await recordFile(r.rel);
-    }
-    return send(res, 200, { ok: true, deleted: r.rel });
-  }
-
-  if (!r.rel.includes('/')) return send(res, 400, { error: 'files must live inside a project folder, e.g. myproject/README.md' });
-  if (!allowedFile(r.abs)) return send(res, 400, { error: `file type not allowed; use one of ${[...ALLOWED_EXT].join(' ')}` });
-  if (st?.isDirectory()) return send(res, 409, { error: 'path is a directory' });
-  const body = await readBody(req);
-  await atomicWrite(r.abs, body);
-  if (HISTORY && isMd(r.abs)) await recordFile(r.rel);
-  return send(res, st ? 200 : 201, { ok: true, path: r.rel, created: !st, bytes: body.length });
+async function serveDocFile(res, rel) {
+  const s = splitPath(rel);
+  const sha = s?.project.head && s.project.files.get(s.rest);
+  if (!sha) return send(res, 404, { error: 'not found' });
+  const blob = (await readBlobs(s.project.gitDir, [sha])).get(sha);
+  if (!blob) return send(res, 404, { error: 'not found' });
+  const ext = path.extname(s.rest).toLowerCase();
+  const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Content-Length': blob.length, 'Cache-Control': 'no-cache' };
+  // Never let an SVG from a repo run as a page on this origin.
+  if (ext === '.svg') headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+  res.writeHead(200, headers);
+  res.end(blob);
 }
 
 async function serveFile(res, abs, type) {
-  const st = await statOrNull(abs);
+  const st = await fsp.stat(abs).catch(() => null);
   if (!st?.isFile()) return send(res, 404, { error: 'not found' });
   const ext = path.extname(abs).toLowerCase();
-  // Never let docs-folder HTML/SVG run as a page on this origin.
-  let mime = type || MIME[ext] || 'application/octet-stream';
-  if (!type && ext === '.html') mime = 'text/plain; charset=utf-8';
-  const headers = { 'Content-Type': mime, 'Content-Length': st.size, 'Cache-Control': 'no-cache' };
-  if (ext === '.svg') headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
-  res.writeHead(200, headers);
-  fs.createReadStream(abs).pipe(res);
+  res.writeHead(200, { 'Content-Type': type || MIME[ext] || 'application/octet-stream', 'Content-Length': st.size, 'Cache-Control': 'no-cache' });
+  res.end(await fsp.readFile(abs));
 }
 
 function serveStatic(res, rel) {
@@ -564,32 +629,16 @@ function serveStatic(res, rel) {
   if (rel === 'hljs-dark.css') return serveFile(res, path.join(HLJS_STYLES, 'github-dark.css'));
   if (rel === 'purify.js') return serveFile(res, path.join(MODULES, 'dompurify/dist/purify.es.mjs'), MIME['.js']);
   const abs = path.join(PUBLIC, path.normalize('/' + rel));
-  return serveFile(res, abs, abs.endsWith('.html') ? MIME['.html'] : undefined);
+  return serveFile(res, abs);
 }
 
 // ---------- live updates (SSE) ----------
 const clients = new Set();
-const pending = new Set();
-let flushTimer = null;
 
-function notify(rel) {
-  if (!rel) return;
-  rel = rel.split(path.sep).join('/');
-  if (rel.split('/').some(hidden)) return;
-  scheduleHistory(rel);
-  // Announce only servable files by name. For anything else, announce its folder,
-  // so clients still refresh without learning the names of non-public files.
-  if (!allowedFile(rel)) {
-    if (!rel.includes('/')) return;
-    rel = rel.slice(0, rel.lastIndexOf('/'));
-  }
-  pending.add(rel);
-  clearTimeout(flushTimer);
-  flushTimer = setTimeout(() => {
-    const msg = `data: ${JSON.stringify({ paths: [...pending] })}\n\n`;
-    pending.clear();
-    for (const c of clients) c.write(msg);
-  }, 150);
+function notify(paths) {
+  if (!paths.length) return;
+  const msg = `data: ${JSON.stringify({ paths })}\n\n`;
+  for (const c of clients) c.write(msg);
 }
 
 function sse(req, res) {
@@ -601,47 +650,7 @@ function sse(req, res) {
   clients.add(res);
   req.on('close', () => clients.delete(res));
 }
-setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000);
-
-async function snapshot(absDir, relDir, map) {
-  const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
-  for (const e of entries) {
-    if (hidden(e.name)) continue;
-    const rel = relDir ? `${relDir}/${e.name}` : e.name;
-    const abs = path.join(absDir, e.name);
-    if (e.isDirectory()) await snapshot(abs, rel, map);
-    else if (e.isFile()) {
-      const st = await statOrNull(abs);
-      if (st) map.set(rel, `${st.mtimeMs}:${st.size}`);
-    }
-  }
-}
-
-function startWatcher() {
-  if (!POLL_MS) {
-    try {
-      fs.watch(REAL_DOCS, { recursive: true }, (_ev, f) => notify(f?.toString()))
-        .on('error', (e) => console.error('watcher error:', e.message));
-      console.log('live updates: inotify');
-      return;
-    } catch (e) {
-      console.warn('fs.watch unavailable, falling back to polling:', e.message);
-    }
-  }
-  let prev = null;
-  const scan = async () => {
-    const next = new Map();
-    await snapshot(REAL_DOCS, '', next);
-    if (prev) {
-      for (const [k, v] of next) if (prev.get(k) !== v) notify(k);
-      for (const k of prev.keys()) if (!next.has(k)) notify(k);
-    }
-    prev = next;
-  };
-  const ms = POLL_MS || 1000;
-  scan().finally(() => setInterval(() => scan().catch(() => {}), ms));
-  console.log(`live updates: polling every ${ms}ms`);
-}
+setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000).unref();
 
 // ---------- router ----------
 const server = http.createServer(async (req, res) => {
@@ -653,45 +662,42 @@ const server = http.createServer(async (req, res) => {
     const q = (k) => url.searchParams.get(k);
 
     if (p === '/healthz') return send(res, 200, { ok: true });
+    if (p === '/api/sync') return await handleSync(req, res, url);
     if (p.startsWith('/api/raw/')) return await handleRaw(req, res, p.slice('/api/raw/'.length), url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'method not allowed' });
 
     if (p === '/api/events') return sse(req, res);
-    if (p === '/api/projects') return send(res, 200, await listProjects());
+    if (p === '/api/projects') return send(res, 200, listProjects());
     if (p === '/api/tree') {
-      const r = await resolveSafe(q('project'));
-      if (!r?.rel) return send(res, 400, { error: 'missing or invalid ?project=' });
-      return send(res, 200, await walk(r.abs, r.rel, true));
+      const proj = projects.get(q('project') || '');
+      if (!proj?.head) return send(res, 400, { error: 'missing or invalid ?project=' });
+      return send(res, 200, buildTree(proj, '', true));
     }
     if (p === '/api/page') {
       const page = q('rev') != null ? await getRevisionPage(q('path'), q('rev'))
         : q('version') != null ? await getVersionPage(q('path'), q('version'))
-          : await getPage(q('path'));
+          : getPage(q('path'));
       return page ? send(res, 200, page) : send(res, 404, { error: 'not found' });
     }
     if (p === '/api/history') {
       if (q('path')) {
-        const h = await pageHistory(q('path'));
+        const h = pageHistory(q('path'));
         return h ? send(res, 200, h) : send(res, 400, { error: 'invalid ?path= (must be a .md page)' });
       }
-      const h = q('project') && await projectHistory(q('project'), {
-        commit: q('commit'), version: q('version'), limit: Math.min(Number(q('limit')) || 200, 1000),
+      const h = q('project') && projectHistory(q('project'), {
+        commit: q('commit'), version: q('version')?.replace(/^v/i, ''), limit: Math.min(Number(q('limit')) || 200, 1000),
       });
       return h ? send(res, 200, h) : send(res, 400, { error: 'pass ?path=<page.md> or ?project=NAME' });
     }
     if (p === '/api/versions') {
-      const v = q('project') && await listVersions(q('project'));
+      const v = q('project') && listVersions(q('project'));
       return v ? send(res, 200, v) : send(res, 400, { error: 'missing or invalid ?project=' });
     }
-    if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
+    if (p === '/api/search') return send(res, 200, search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
-    if (p.startsWith('/files/')) {
-      const r = await resolveSafe(p.slice('/files/'.length));
-      if (!r) return send(res, 400, { error: 'invalid path' });
-      return allowedFile(r.abs) ? await serveFile(res, r.abs) : send(res, 404, { error: 'not found' });
-    }
+    if (p.startsWith('/files/')) return await serveDocFile(res, p.slice('/files/'.length));
     if (p.startsWith('/static/')) return await serveStatic(res, p.slice('/static/'.length));
-    return await serveStatic(res, 'index.html'); // SPA routes: /, /p/..., /search
+    return await serveFile(res, path.join(PUBLIC, 'index.html'), MIME['.html']); // SPA routes: /, /p/..., /search
   } catch (e) {
     if (!e.status) console.error(e);
     // Only deliberate errors carry their message; others could leak internal paths.
@@ -700,14 +706,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-await fsp.mkdir(DOCS, { recursive: true });
-REAL_DOCS = await fsp.realpath(DOCS);
-HIST_ROOT = path.join(REAL_DOCS, '.history');
-if (HISTORY && (await fsp.lstat(HIST_ROOT).catch(() => null))?.isSymbolicLink()) {
-  console.error('history disabled: .history is a symlink');
-  HISTORY = false;
-}
-startWatcher();
-// Catch up on edits made while the server was down (first run: imports every page as its first version).
-if (HISTORY) reconcile().then(() => console.log('history: up to date')).catch((e) => console.error('history:', e.message));
-server.listen(PORT, () => console.log(`docs-hub listening on :${PORT}, serving ${REAL_DOCS}`));
+await fsp.mkdir(REPOS, { recursive: true });
+await loadConfig();
+server.listen(PORT, () => console.log(`docs-hub listening on :${PORT}, ${projects.size} project(s) from ${CONFIG}`));
+// Fetch every repo at start, then on a timer as a fallback for missed sync calls (SYNC_INTERVAL_MIN=0 turns the timer off).
+syncAll().then((r) => console.log('sync:', r.map((x) => `${x.project} ${x.error ? 'failed' : x.commit?.slice(0, 7)}`).join(', ') || 'no projects'));
+if (SYNC_MIN > 0) setInterval(() => syncAll().catch((e) => console.error('sync:', e.message)), SYNC_MIN * 60000).unref();
