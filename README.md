@@ -6,7 +6,7 @@ Self-hosted markdown documentation server for multiple projects. Each project ke
 
 - UI: http://localhost:3200
 - Projects to serve: `./data/projects.json` (see [`projects.example.json`](projects.example.json)).
-- Full usage, including the HTTP API, sync webhooks and agent conventions: [`docs/README.md`](docs/README.md), which you can also read in the UI.
+- Full documentation in [`docs/`](docs/README.md), which you can also read in the UI: a user guide (`docs/01-user-guide/`: install, add projects, write docs, private projects) and a developer guide (`docs/02-developer-guide/`: architecture, API, development).
 
 ## Image
 
@@ -51,7 +51,7 @@ Options (set in `.env`):
 | `GIT_TOKEN` | *(empty)* | Read-only token for private repositories (GitHub fine-grained token with **Contents: read**). Sent only to `GIT_TOKEN_HOST`, never stored in the clones |
 | `GIT_TOKEN_HOST` | `github.com` | The only host `GIT_TOKEN` is sent to |
 | `SYNC_INTERVAL_MIN` | `15` | Fetch every repository this often, as a fallback for missed sync calls. `0` turns the timer off |
-| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`, `SESSION_SECRET`, `OIDC_ALLOWED_USERS` | *(empty)* | Sign-in with OpenID Connect, so readers can see private projects. See [Private projects](docs/README.md#private-projects) |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`, `SESSION_SECRET`, `OIDC_ALLOWED_USERS` | *(empty)* | Sign-in with OpenID Connect, so readers can see private projects. See [Private projects and sign-in](docs/01-user-guide/04-private-projects.md) |
 
 A project is private when its GitHub repository is private (or when marked `"private": true` in `projects.json`, or `private: true` in its `docs/README.md` frontmatter). Private projects are only shown to signed-in readers and API-token holders.
 
