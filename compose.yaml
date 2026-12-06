@@ -6,7 +6,7 @@ services:
     image: ghcr.io/katalysatorn/docs-hub:latest
     container_name: docs-hub
     restart: unless-stopped
-    # Run as the host user so files written via the API stay editable on the host.
+    # Run as the host user so the clones in ./data stay owned by it.
     user: "1000:1000"
     # Hardening: immutable root fs, no Linux capabilities, no privilege escalation, bounded resources.
     read_only: true
@@ -19,16 +19,18 @@ services:
     mem_limit: 256m
     pids_limit: 100
     environment:
-      - DOCS_DIR=/docs
+      - DATA_DIR=/data
       - PORT=3000
-      # Writes (PUT/DELETE) need "Authorization: Bearer <token>". Unset = API is read-only.
+      # Needed for POST /api/sync (Bearer token, or the secret of a GitHub webhook). Unset = sync only on start and timer.
       - API_TOKEN=${API_TOKEN:-}
-      # Page history in /docs/.history. Set to 0 to turn it off.
-      - HISTORY=${HISTORY:-1}
-      # Set to e.g. 1000 to poll instead of inotify (only needed on mounts without inotify, like /mnt/c).
-      - POLL_INTERVAL_MS=${POLL_INTERVAL_MS:-0}
+      # Read-only token for private repos; sent only to GIT_TOKEN_HOST, never stored in the clones.
+      - GIT_TOKEN=${GIT_TOKEN:-}
+      - GIT_TOKEN_HOST=${GIT_TOKEN_HOST:-github.com}
+      # Fetch every repo this often, as a fallback for missed sync calls. 0 = only at start and on /api/sync.
+      - SYNC_INTERVAL_MIN=${SYNC_INTERVAL_MIN:-15}
     volumes:
-      - ./data:/docs
+      # projects.json (which repos to serve) and repos/ (the bare clones docs-hub keeps).
+      - ./data:/data
     ports:
       - 3200:3000
 networks: {}
