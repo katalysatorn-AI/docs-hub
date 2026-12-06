@@ -19,6 +19,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const TOKEN = process.env.API_TOKEN || '';
 const GIT_TOKEN = process.env.GIT_TOKEN || '';
 const GIT_TOKEN_HOST = process.env.GIT_TOKEN_HOST || 'github.com';
+const GITHUB_API = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const SYNC_MIN = process.env.SYNC_INTERVAL_MIN === undefined ? 15 : Number(process.env.SYNC_INTERVAL_MIN);
 const MAX_BODY = 1024 * 1024;
 const PUBLIC = path.join(import.meta.dirname, 'public');
@@ -220,6 +221,15 @@ async function docsTree(p, ref) {
 /** name -> { name, repo, branch, dir, gitDir, head, files, md, log, tags, ... } */
 const projects = new Map();
 
+/** "owner/name" of a github.com repo URL, else null. */
+function githubSlug(url) {
+  try {
+    const u = new URL(url);
+    const m = u.host === 'github.com' && /^\/([\w.-]+)\/([\w.-]+?)(\.git)?\/?$/.exec(u.pathname);
+    return m ? `${m[1]}/${m[2]}` : null;
+  } catch { return null; }
+}
+
 async function readConfig() {
   const raw = JSON.parse(await fsp.readFile(CONFIG, 'utf8'));
   const list = Array.isArray(raw) ? raw : raw.projects;
@@ -232,7 +242,11 @@ async function readConfig() {
       console.error('projects.json: skipping invalid entry', JSON.stringify(e.name ?? null));
       continue;
     }
-    out.push({ name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir, private: e.private === true });
+    out.push({
+      name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir,
+      private: typeof e.private === 'boolean' ? e.private : null, // null: follow the GitHub repo's visibility
+      github: (typeof e.github === 'string' && /^[\w.-]+\/[\w.-]+$/.test(e.github) ? e.github : githubSlug(e.repo))?.toLowerCase() ?? null,
+    });
   }
   return out;
 }
@@ -248,9 +262,13 @@ async function loadConfig() {
   for (const name of projects.keys()) if (!names.has(name)) projects.delete(name);
   for (const c of list) {
     const cur = projects.get(c.name);
-    if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) { cur.private = c.private; continue; }
+    if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) {
+      if (cur.github !== c.github) cur.repoPrivate = null;
+      Object.assign(cur, { private: c.private, github: c.github });
+      continue;
+    }
     const p = { ...c, gitDir: path.join(REPOS, `${c.name}.git`), head: null, files: new Map(), md: new Map(),
-      byPath: new Map(), entries: [], tags: [], version: null, updated: 0, queue: Promise.resolve() };
+      byPath: new Map(), entries: [], tags: [], version: null, repoPrivate: null, updated: 0, queue: Promise.resolve() };
     projects.set(c.name, p);
     await loadIndex(p).catch(() => {}); // a repo cloned on an earlier run is served right away
   }
@@ -322,6 +340,7 @@ function syncProject(p) {
       await fsp.rm(p.gitDir, { recursive: true, force: true });
       await git(null, [...authArgs(p.repo), 'clone', '--quiet', '--bare', '--no-tags', '--single-branch', '--branch', p.branch, p.repo, p.gitDir]);
     }
+    await fetchVisibility(p);
     const before = p.head;
     const oldFiles = p.files;
     await git(p.gitDir, [...authArgs(p.repo), 'fetch', '--quiet', '--prune', '--no-tags', '--force', p.repo,
@@ -408,11 +427,32 @@ function lastChange(p, rest) {
 
 const isTrue = (v) => /^(true|yes|1)$/i.test(String(v ?? '').trim());
 
-/** Private: `"private": true` in projects.json, or `private: true` in the frontmatter of the docs README. */
+/**
+ * Private when `"private": true` in projects.json or `private: true` in the docs README frontmatter.
+ * Otherwise `"private": false` makes it public, and with neither it follows its GitHub repo:
+ * private while the repo is private, or while its visibility is not known yet (fails closed).
+ */
 function isPrivate(p) {
-  if (p.private) return true;
+  if (p.private === true) return true;
   const idx = findIndex(p.files, '');
-  return !!idx && isTrue(splitFrontmatter(p.md.get(idx) ?? '').meta.private);
+  if (idx && isTrue(splitFrontmatter(p.md.get(idx) ?? '').meta.private)) return true;
+  if (p.private === false) return false;
+  return p.github ? p.repoPrivate !== false : false;
+}
+
+/** Ask GitHub whether the repo is private. 404 means private (or gone) to us. Errors keep the last answer. */
+async function fetchVisibility(p) {
+  if (!p.github) return;
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'docs-hub' };
+  if (GIT_TOKEN && GIT_TOKEN_HOST === 'github.com') headers.Authorization = `Bearer ${GIT_TOKEN}`;
+  try {
+    const r = await fetch(`${GITHUB_API}/repos/${p.github}`, { headers, signal: AbortSignal.timeout(10000) });
+    if (r.ok) p.repoPrivate = (await r.json()).private !== false;
+    else if (r.status === 404) p.repoPrivate = true;
+    else console.error(`visibility ${p.name}: GitHub answered ${r.status}`);
+  } catch (e) {
+    console.error(`visibility ${p.name}:`, e.message);
+  }
 }
 
 function listProjects(signedIn) {
@@ -600,13 +640,19 @@ async function handleSync(req, res, url) {
 
   await loadConfig();
   let names = url.searchParams.get('project') ? [url.searchParams.get('project')] : null;
-  if (!names && req.headers['x-github-event']) {
-    // A webhook with no ?project=: sync the projects whose repo it came from.
-    let full = '';
-    try { full = JSON.parse(body.toString('utf8')).repository?.full_name || ''; } catch { /* not JSON */ }
-    const hits = [...projects.values()].filter((p) => full && p.repo.replace(/\.git$/, '').toLowerCase().endsWith('/' + full.toLowerCase()));
-    if (!hits.length) return send(res, 404, { error: 'no project uses this repository' });
-    names = hits.map((p) => p.name);
+  if (req.headers['x-github-event']) {
+    let repo = {};
+    try { repo = JSON.parse(body.toString('utf8')).repository || {}; } catch { /* not JSON */ }
+    const full = String(repo.full_name || '').toLowerCase();
+    const hits = [...projects.values()].filter((p) => full && (p.github === full
+      || p.repo.replace(/\.git$/, '').toLowerCase().endsWith('/' + full)));
+    // A signed webhook says whether the repo is private now: apply it before anything else.
+    if (typeof repo.private === 'boolean') for (const p of hits) p.repoPrivate = repo.private;
+    // With no ?project=, sync the projects whose repo it came from.
+    if (!names) {
+      if (!hits.length) return send(res, 404, { error: 'no project uses this repository' });
+      names = hits.map((p) => p.name);
+    }
   }
   if (names && !names.every((n) => projects.has(n))) return send(res, 404, { error: 'unknown project' });
   const results = await syncAll(names);
