@@ -2,11 +2,11 @@
 
 [![Caveman](https://img.shields.io/badge/written_with-caveman-orange?style=flat-square)](https://github.com/JuliusBrussee/caveman)
 
-Self-hosted, live-reloading markdown documentation server for multiple projects.
+Self-hosted markdown documentation server for multiple projects. Each project keeps its docs in its own git repository under `docs/`; docs-hub serves only those files, with history and release views from git.
 
 - UI: http://localhost:3200
-- Docs live in `./data/<project>/**/*.md`. Edits appear in the browser right away, with no restart.
-- Full usage, including the HTTP API and agent conventions: [`data/docs-hub/README.md`](data/docs-hub/README.md), which you can also read in the UI.
+- Projects to serve: `./data/projects.json` (see [`projects.example.json`](projects.example.json)).
+- Full usage, including the HTTP API, sync webhooks and agent conventions: [`docs/README.md`](docs/README.md), which you can also read in the UI.
 
 ## Image
 
@@ -40,23 +40,28 @@ A local `--build` is replaced by the published image at the next run; to keep it
 Without the compose file:
 
 ```bash
-docker run -d -p 3200:3000 -v ./data:/docs -e API_TOKEN=... ghcr.io/katalysatorn/docs-hub:latest
+docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghcr.io/katalysatorn/docs-hub:latest
 ```
 
 Options (set in `.env`):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `API_TOKEN` | *(empty)* | Required for API writes (`PUT`/`DELETE`) as `Authorization: Bearer <token>`. If it is unset, the API is read-only. The web UI is always read-only. |
-| `HISTORY` | `1` | Keep every version of each page in `data/.history/`. Set to `0` to turn history off |
-| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`, `SESSION_SECRET`, `OIDC_ALLOWED_USERS` | *(empty)* | Sign-in with OpenID Connect, so readers can see private projects. See [Private projects](data/docs-hub/README.md#private-projects) |
-| `POLL_INTERVAL_MS` | `0` | Poll for changes instead of using inotify. Only needed for mounts without inotify, such as `/mnt/c/...` on WSL |
+| `API_TOKEN` | *(empty)* | Needed for `POST /api/sync`, as `Authorization: Bearer <token>` or as the secret of a GitHub webhook. Also reads private projects. If it is unset, docs-hub syncs only at start and on its timer. |
+| `GIT_TOKEN` | *(empty)* | Read-only token for private repositories (GitHub fine-grained token with **Contents: read**). Sent only to `GIT_TOKEN_HOST`, never stored in the clones |
+| `GIT_TOKEN_HOST` | `github.com` | The only host `GIT_TOKEN` is sent to |
+| `SYNC_INTERVAL_MIN` | `15` | Fetch every repository this often, as a fallback for missed sync calls. `0` turns the timer off |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`, `SESSION_SECRET`, `OIDC_ALLOWED_USERS` | *(empty)* | Sign-in with OpenID Connect, so readers can see private projects. See [Private projects](docs/README.md#private-projects) |
 
-Projects with `private: true` in their `README.md` frontmatter are only shown to signed-in readers and API-token holders.
+Projects marked `"private": true` in `projects.json` (or `private: true` in their `docs/README.md` frontmatter) are only shown to signed-in readers and API-token holders.
 
-Run the tests with `cd app && npm test` (Node 22).
+Only `app/` is code. `data/` holds `projects.json` and the bare clones (`data/repos/`); it is mounted, never baked into the image.
 
-Only `app/` is code. Content in `data/` is mounted, never baked into the image.
+## Tests
+
+```bash
+cd app && npm ci && npm test   # needs git on PATH
+```
 
 ## License
 

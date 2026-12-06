@@ -1,0 +1,6 @@
+{
+  "projects": [
+    { "name": "docs-hub", "repo": "https://github.com/katalysatorn/docs-hub.git" },
+    { "name": "my-project", "repo": "https://github.com/example/my-project.git", "branch": "main", "dir": "docs" }
+  ]
+}

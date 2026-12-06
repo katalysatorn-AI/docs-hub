@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
 
       - name: Test
-        run: docker run --rm -v "$PWD/app":/src:ro node:22-alpine sh -c 'cp -r /src /app && cd /app && npm ci --no-audit --no-fund && npm test'
+        run: docker run --rm -v "$PWD/app":/src:ro node:22-alpine sh -c 'apk add --no-cache git && cp -r /src /app && cd /app && npm ci --no-audit --no-fund && npm test'
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 

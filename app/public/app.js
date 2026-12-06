@@ -202,10 +202,10 @@ async function showPage(p, { keepScroll = false } = {}) {
   renderArticle(page, keepScroll, scrollY);
 }
 
-// What the page documents: `commit:` and `version:` from its frontmatter.
+// Where the page comes from: the release and commit that last changed it.
 function sourceBadges(v) {
-  return (v.version ? `<span class="badge" title="Documents version">v${esc(String(v.version).replace(/^v/, ''))}</span>` : '')
-    + (v.commit ? `<span class="badge mono" title="Documents commit ${esc(v.commit)}">${esc(String(v.commit).slice(0, 7))}</span>` : '');
+  return (v.version ? `<span class="badge" title="Last changed in release">v${esc(String(v.version).replace(/^v/, ''))}</span>` : '')
+    + (v.commit ? `<span class="badge mono" title="Last changed in commit ${esc(v.commit)}">${esc(String(v.commit).slice(0, 7))}</span>` : '');
 }
 
 function renderArticle(page, keepScroll, scrollY) {
@@ -263,7 +263,7 @@ async function showAtVersion(p, v, { keepScroll = false } = {}) {
       <span>${esc(state.project)} docs for <b>${esc(vLabel(v))}</b>${exact ? '' : page.version
         ? ` · page unchanged since ${esc(vLabel(page.version))}` : ' · page unchanged since before the first release'}
         · saved ${esc(fmtDate(page.mtime))}</span>
-      ${page.commit ? `<span class="badge mono" title="Documents commit ${esc(page.commit)}">${esc(String(page.commit).slice(0, 7))}</span>` : ''}
+      ${page.commit ? `<span class="badge mono" title="Changed in commit ${esc(page.commit)}">${esc(String(page.commit).slice(0, 7))}</span>` : ''}
       <span class="spacer"></span>
       <a class="btn" href="/p/${enc(page.path)}?history">History</a>
       <a class="btn" href="/p/${enc(page.path)}">Latest</a>
@@ -293,7 +293,7 @@ async function showHistory(p) {
     <h1>History</h1>
     <p class="meta"><code>${esc(h.path)}</code> · ${h.versions.length} change${h.versions.length === 1 ? '' : 's'}</p>
     ${h.versions.length ? `<table class="history">
-      <thead><tr><th>Saved</th><th>Documents</th><th>Change</th><th></th></tr></thead>
+      <thead><tr><th>Changed</th><th>Release</th><th>Change</th><th></th></tr></thead>
       <tbody>${h.versions.map((v, i) => `<tr>
         <td title="${esc(fmtDate(v.ts))}">${esc(fmtDate(v.ts))}<div class="meta">${ago(v.ts)}</div></td>
         <td>${sourceBadges(v) || '<span class="meta">–</span>'}</td>
@@ -311,7 +311,7 @@ async function showRevision(p, rev, { keepScroll = false } = {}) {
   historyChrome(page.path, `${page.title} (old version)`);
   main.innerHTML = `
     <div class="rev-banner">
-      <span>Old version saved ${page.mtime ? esc(fmtDate(page.mtime)) : ''}</span> ${sourceBadges(page)}
+      <span>Old version from ${page.mtime ? esc(fmtDate(page.mtime)) : ''}</span> ${sourceBadges(page)}
       <span class="spacer"></span>
       <a class="btn" href="/p/${enc(page.path)}?diff=${rev}">Diff</a>
       <a class="btn" href="/p/${enc(page.path)}?history">History</a>
@@ -355,11 +355,11 @@ async function showChanges(project, commit, version) {
   main.innerHTML = `
     <h1>Changes</h1>
     <p class="meta">${commit || version
-      ? `Changes made while the project was at ${version ? `<b>${esc(vLabel(version))}</b>` : ''}${commit && version ? ', ' : ''}${commit ? `commit <code>${esc(commit)}</code>` : ''}
+      ? `Changes in ${version ? `<b>${esc(vLabel(version))}</b>` : ''}${commit && version ? ', ' : ''}${commit ? `commit <code>${esc(commit)}</code>` : ''}
         · <a href="/p/${enc(project)}?changes">all changes</a>${version ? ` · <a href="/p/${enc(project)}?v=${encodeURIComponent(version)}">browse ${esc(vLabel(version))}</a>` : ''}`
       : 'Most recent page changes in this project. Click a version or commit to see every change made for it.'}</p>
     ${list.length ? `<table class="history">
-      <thead><tr><th>Saved</th><th>Page</th><th>Documents</th><th>Change</th></tr></thead>
+      <thead><tr><th>Changed</th><th>Page</th><th>Release</th><th>Change</th></tr></thead>
       <tbody>${list.map((v) => `<tr>
         <td title="${esc(fmtDate(v.ts))}">${ago(v.ts)}</td>
         <td><a href="/p/${enc(v.path)}${v.rev ? `?diff=${v.rev}` : '?history'}">${esc(v.path.slice(project.length + 1))}</a></td>

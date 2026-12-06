@@ -1,172 +1,213 @@
-// End-to-end: runs server.js against a temporary docs folder and a fake OpenID provider.
-import test from 'node:test';
+// End-to-end tests: build a git repo with docs/, point docs-hub at it, and query the HTTP API.
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+
+const TOKEN = 'test-token';
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-hub-test-'));
+const repo = path.join(tmp, 'repo');
+const repo256 = path.join(tmp, 'repo256');
+const data = path.join(tmp, 'data');
+let server, base;
+
+const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const g = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { env, encoding: 'utf8' }).trim();
+const write = (rel, text) => {
+  fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+  fs.writeFileSync(path.join(repo, rel), text);
+};
+let clock = 1_700_000_000;
+const commit = (msg) => {
+  clock += 60;
+  const d = `${clock} +0000`;
+  execFileSync('git', ['-C', repo, 'add', '-A'], { env });
+  execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', msg],
+    { env: { ...env, GIT_AUTHOR_DATE: d, GIT_COMMITTER_DATE: d } });
+  return g('rev-parse', 'HEAD');
+};
+
+const get = async (p) => {
+  const r = await fetch(base + p);
+  const type = r.headers.get('content-type') || '';
+  return { status: r.status, body: type.includes('json') ? await r.json() : await r.text() };
+};
+const sync = (headers = { Authorization: `Bearer ${TOKEN}` }, body = '', q = '') =>
+  fetch(`${base}/api/sync${q}`, { method: 'POST', headers, body }).then(async (r) => ({ status: r.status, body: await r.json() }));
 
 const freePort = () => new Promise((resolve) => {
-  const s = http.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => resolve(port)); });
 });
 
-// ---- fake OpenID provider ----
-const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-const codes = new Map(); // code -> { nonce, challenge, sub, email }
-let issuer;
-const idp = http.createServer(async (req, res) => {
-  const url = new URL(req.url, issuer);
-  const json = (o, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
-  if (url.pathname === '/.well-known/openid-configuration') {
-    return json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/jwks` });
-  }
-  if (url.pathname === '/jwks') return json({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'k1', use: 'sig' }] });
-  if (url.pathname === '/token') {
-    let body = ''; for await (const c of req) body += c;
-    const f = new URLSearchParams(body);
-    const auth = Buffer.from((req.headers.authorization || '').replace(/^Basic /, ''), 'base64').toString();
-    const c = codes.get(f.get('code'));
-    codes.delete(f.get('code'));
-    const verifier = crypto.createHash('sha256').update(f.get('code_verifier') || '').digest('base64url');
-    if (auth !== 'docs:s3cret' || !c || verifier !== c.challenge) return json({ error: 'invalid_grant' }, 400);
-    const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-    const now = Math.floor(Date.now() / 1000);
-    const data = `${enc({ alg: 'RS256', kid: 'k1' })}.${enc({ iss: issuer, aud: 'docs', sub: c.sub, email: c.email, email_verified: true, name: 'Ada', nonce: c.nonce, iat: now, exp: now + 300 })}`;
-    return json({ id_token: `${data}.${crypto.sign('sha256', Buffer.from(data), privateKey).toString('base64url')}`, token_type: 'Bearer' });
-  }
-  res.writeHead(404); res.end();
-});
+const c = {};
+before(async () => {
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q', '-b', 'main', repo], { env });
+  write('README.md', '# Repo root readme\n\nNot part of the docs.\n');
+  write('src/secret.js', 'export const secret = "do-not-serve";\n');
+  write('docs/README.md', '# Sample\n\nSample project summary.\n');
+  write('docs/guide.md', '# Guide\n\nFirst version.\n');
+  write('docs/.hidden.md', '# Hidden\n');
+  c.first = commit('Add docs');
+  g('tag', 'v1.0.0');
+  write('docs/guide.md', '# Guide\n\nSecond version.\n');
+  write('docs/sub/page.md', '# Sub page\n\nNested.\n');
+  write('docs/images/logo.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  c.second = commit('Edit guide');
+  g('tag', '-a', 'v1.1.0', '-m', 'release');
+  write('docs/guide.md', '# Guide\n\nUnreleased version.\n');
+  write('docs/old.md', '# Old\n');
+  c.third = commit('More docs');
+  fs.rmSync(path.join(repo, 'docs/old.md'));
+  c.fourth = commit('Remove old page');
 
-// ---- docs-hub under test ----
-const docs = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-hub-test-'));
-const write = (rel, s) => { fs.mkdirSync(path.dirname(path.join(docs, rel)), { recursive: true }); fs.writeFileSync(path.join(docs, rel), s); };
-write('pub/README.md', '# Public\n\nOpen docs.\n');
-write('priv/README.md', '---\nprivate: true\n---\n\n# Secret\n\nHidden docs.\n');
-write('priv/page.md', '# Page\n\nzebrafish\n');
-write('priv/img.png', 'png');
+  execFileSync('git', ['init', '-q', '-b', 'main', '--object-format=sha256', repo256], { env });
+  fs.mkdirSync(path.join(repo256, 'docs'));
+  fs.writeFileSync(path.join(repo256, 'docs/README.md'), '# Two five six\n');
+  execFileSync('git', ['-C', repo256, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'add', '-A'], { env });
+  execFileSync('git', ['-C', repo256, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'docs'], { env });
+  c.sha256 = execFileSync('git', ['-C', repo256, 'rev-parse', 'HEAD'], { env, encoding: 'utf8' }).trim();
 
-let base, child;
-const TOKEN = 'test-token';
-test.before(async () => {
-  const idpPort = await freePort();
-  issuer = `http://127.0.0.1:${idpPort}`;
-  await new Promise((r) => idp.listen(idpPort, '127.0.0.1', r));
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(data, 'projects.json'), JSON.stringify({ projects: [{ name: 'sample', repo, branch: 'main' }, { name: 'sha256', repo: repo256 }] }));
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
-  child = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'server.js')], {
-    env: {
-      ...process.env, DOCS_DIR: docs, PORT: String(port), HISTORY: '0', API_TOKEN: TOKEN,
-      OIDC_ISSUER: issuer, OIDC_CLIENT_ID: 'docs', OIDC_CLIENT_SECRET: 's3cret', PUBLIC_URL: base,
-      OIDC_ALLOWED_USERS: 'ada@example.com, user-2',
-    },
-    stdio: ['ignore', 'ignore', 'inherit'],
+  server = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'server.js')], {
+    env: { ...env, DATA_DIR: data, PORT: String(port), API_TOKEN: TOKEN, SYNC_INTERVAL_MIN: '0' }, stdio: 'ignore',
   });
   for (let i = 0; i < 100; i++) {
-    if (await fetch(`${base}/healthz`).then((r) => r.ok, () => false)) return;
-    await new Promise((r) => setTimeout(r, 50));
+    const r = await get('/api/projects').catch(() => null);
+    if (r?.body?.length === 2) return;
+    await new Promise((res) => setTimeout(res, 100));
   }
-  throw new Error('server did not start');
-});
-test.after(() => { child?.kill(); idp.close(); fs.rmSync(docs, { recursive: true, force: true }); });
-
-const get = (p, headers = {}) => fetch(base + p, { headers, redirect: 'manual' });
-const PRIVATE_URLS = [
-  '/api/page?path=priv', '/api/page?path=priv/page.md', '/api/tree?project=priv', '/api/versions?project=priv',
-  '/api/history?path=priv/page.md', '/api/history?project=priv', '/api/raw/priv/page.md', '/files/priv/img.png',
-  '/api/page?path=/priv/page.md',
-];
-
-/** Sign in through the fake provider as the given user; returns the session Cookie header. */
-async function signIn({ sub = 'user-1', email = 'ada@example.com', ret = '/p/priv' } = {}) {
-  const start = await get('/auth/login?return=' + encodeURIComponent(ret));
-  assert.equal(start.status, 302);
-  const auth = new URL(start.headers.get('location'));
-  assert.equal(auth.origin + auth.pathname, `${issuer}/authorize`);
-  assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
-  assert.equal(auth.searchParams.get('redirect_uri'), `${base}/auth/callback`);
-  const flowCookie = start.headers.getSetCookie()[0].split(';')[0];
-  const code = crypto.randomBytes(8).toString('hex');
-  codes.set(code, { nonce: auth.searchParams.get('nonce'), challenge: auth.searchParams.get('code_challenge'), sub, email });
-  const cb = await get(`/auth/callback?code=${code}&state=${auth.searchParams.get('state')}`, { Cookie: flowCookie });
-  const session = cb.headers.getSetCookie().map((c) => c.split(';')[0]).find((c) => c.startsWith('docs_session=') && c.length > 14);
-  return { cb, cookie: session };
-}
-
-test('signed out: private projects are hidden everywhere', async () => {
-  const projects = await (await get('/api/projects')).json();
-  assert.deepEqual(projects.map((p) => p.name), ['pub']);
-  assert.equal(projects[0].private, false);
-  for (const u of PRIVATE_URLS) assert.equal((await get(u)).status, 404, u);
-  assert.deepEqual(await (await get('/api/search?q=zebrafish')).json(), []);
-  assert.deepEqual(await (await get('/api/search?q=zebrafish&project=priv')).json(), []);
-  assert.equal((await get('/api/page?path=pub')).status, 200);
-  assert.deepEqual(await (await get('/api/me')).json(), { signIn: true, user: null });
+  throw new Error('server did not come up with the sample project');
 });
 
-test('the API token reads private projects', async () => {
-  const h = { Authorization: `Bearer ${TOKEN}` };
-  assert.equal(await (await get('/api/raw/priv/page.md', h)).text(), '# Page\n\nzebrafish\n');
-  assert.equal((await (await get('/api/projects', h)).json()).length, 2);
+after(() => {
+  server?.kill();
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('signing in through OIDC unlocks private projects', async () => {
-  const { cb, cookie } = await signIn();
-  assert.equal(cb.status, 302);
-  assert.equal(cb.headers.get('location'), '/p/priv');
-  assert.ok(cookie, 'session cookie set');
-  const h = { Cookie: cookie };
-  const me = await (await get('/api/me', h)).json();
-  assert.deepEqual(me.user, { name: 'Ada', email: 'ada@example.com' });
-  const projects = await (await get('/api/projects', h)).json();
-  assert.equal(projects.find((p) => p.name === 'priv').private, true);
-  for (const u of PRIVATE_URLS) assert.equal((await get(u, h)).status, 200, u);
-  assert.equal((await (await get('/api/search?q=zebrafish', h)).json()).length, 1);
-
-  const out = await get('/auth/logout', h);
-  assert.match(out.headers.getSetCookie()[0], /Max-Age=0/);
+test('lists the project from its docs README, with latest release and head commit', async () => {
+  const { body } = await get('/api/projects');
+  assert.deepEqual(body.map((p) => p.name), ['sample', 'sha256']);
+  assert.equal(body[0].title, 'Sample');
+  assert.equal(body[0].description, 'Sample project summary.');
+  assert.equal(body[0].pages, 3);
+  assert.equal(body[0].version, '1.1.0');
+  assert.equal(body[0].commit, c.fourth);
 });
 
-test('sign-in refuses users not on OIDC_ALLOWED_USERS, but allows them by sub', async () => {
-  const denied = await signIn({ sub: 'user-3', email: 'eve@example.com' });
-  assert.equal(denied.cb.status, 403);
-  assert.equal(denied.cookie, undefined);
-  const bySub = await signIn({ sub: 'user-2', email: 'bob@example.com' });
-  assert.equal(bySub.cb.status, 302);
+test('tree holds only pages under docs/, without hidden files', async () => {
+  const { body } = await get('/api/tree?project=sample');
+  const flat = (t) => t.flatMap((n) => (n.children ? flat(n.children) : [n.path]));
+  assert.deepEqual(flat(body).sort(), ['sample/README.md', 'sample/guide.md', 'sample/sub/page.md']);
 });
 
-test('sign-in rejects a bad state, a forged session and an off-site return', async () => {
-  assert.equal((await get('/auth/callback?code=x&state=y')).status, 400);
-  const { cookie } = await signIn({ ret: '//evil.example' });
-  const forged = cookie.replace(/\.[^.]+$/, '.AAAA');
-  assert.equal((await get('/api/page?path=priv', { Cookie: forged })).status, 404);
-  const { cb } = await signIn({ ret: 'https://evil.example/' });
-  assert.equal(cb.headers.get('location'), '/');
+test('serves a page with the commit and release that last changed it', async () => {
+  const { status, body } = await get('/api/page?path=sample/guide');
+  assert.equal(status, 200);
+  assert.match(body.html, /Unreleased version/);
+  assert.equal(body.commit, c.third);
+  assert.equal(body.version, null);
+  const sub = await get('/api/page?path=sample/sub/page.md');
+  assert.equal(sub.body.commit, c.second);
+  assert.equal(sub.body.version, '1.1.0');
 });
 
-test('live updates leave out private files for signed-out readers', async () => {
-  const listen = async (headers) => {
-    const ctrl = new AbortController();
-    const r = await fetch(`${base}/api/events`, { headers, signal: ctrl.signal });
-    const reader = r.body.getReader();
-    let buf = '';
-    return {
-      async next() {
-        while (!buf.includes('data: {')) buf += new TextDecoder().decode((await reader.read()).value);
-        const msg = JSON.parse(buf.slice(buf.indexOf('data: {') + 6).split('\n')[0]);
-        buf = '';
-        return msg.paths;
-      },
-      close: () => ctrl.abort(),
-    };
-  };
-  const anon = await listen({});
-  const admin = await listen({ Authorization: `Bearer ${TOKEN}` });
-  await new Promise((r) => setTimeout(r, 100));
-  write('priv/new.md', '# New\n');
-  assert.deepEqual(await admin.next(), ['priv/new.md']);
-  write('pub/new.md', '# New\n');
-  assert.deepEqual(await anon.next(), ['pub/new.md']); // the private change never arrived
-  anon.close(); admin.close();
+test('never serves anything outside docs/', async () => {
+  for (const p of ['/api/raw/sample/../README.md', '/api/raw/sample/src/secret.js', '/files/sample/../src/secret.js',
+    '/files/sample/.hidden.md', '/api/raw/sample/.hidden.md', '/files/sample/.git/config', '/api/page?path=sample/../src',
+    '/files/sample/%2e%2e/src/secret.js']) {
+    const r = await get(p);
+    assert.notEqual(r.status, 200, p);
+    assert.doesNotMatch(JSON.stringify(r.body), /do-not-serve|Repo root readme/, p);
+  }
+  const search = await get('/api/search?q=do-not-serve');
+  assert.deepEqual(search.body, []);
+  assert.equal((await get('/api/search?q=do-not-serve&project=sample')).body.length, 0);
+});
+
+test('serves images from docs/ with a sandboxing CSP for SVG', async () => {
+  const r = await fetch(`${base}/files/sample/images/logo.svg`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-security-policy'), /sandbox/);
+});
+
+test('page history comes from git, newest first', async () => {
+  const { body } = await get('/api/history?path=sample/guide.md');
+  assert.deepEqual(body.versions.map((v) => [v.event, v.commit, v.version]), [
+    ['update', c.third, null], ['update', c.second, '1.1.0'], ['create', c.first, '1.0.0'],
+  ]);
+  const old = await get(`/api/page?path=sample/guide.md&rev=${c.first.slice(0, 7)}`);
+  assert.match(old.body.html, /First version/);
+  const raw = await get(`/api/raw/sample/guide.md?rev=${c.second}`);
+  assert.match(raw.body, /Second version/);
+});
+
+test('deleted pages keep their history and old versions', async () => {
+  assert.equal((await get('/api/page?path=sample/old.md')).status, 404);
+  const { body } = await get('/api/history?path=sample/old.md');
+  assert.deepEqual(body.versions.map((v) => v.event), ['delete', 'create']);
+  const raw = await get(`/api/raw/sample/old.md?rev=${c.third}`);
+  assert.match(raw.body, /# Old/);
+});
+
+test('release views read the docs at each tag', async () => {
+  const versions = await get('/api/versions?project=sample');
+  assert.deepEqual(versions.body.map((v) => [v.version, v.pages]), [['1.1.0', 2], ['1.0.0', 2]]);
+  const v1 = await get('/api/page?path=sample/guide.md&version=1.0.0');
+  assert.match(v1.body.html, /First version/);
+  assert.equal(v1.body.version, '1.0.0');
+  const readme = await get('/api/page?path=sample/README.md&version=v1.1.0');
+  assert.equal(readme.body.version, '1.0.0', 'unchanged since 1.0.0');
+  assert.equal((await get('/api/page?path=sample/sub/page.md&version=1.0.0')).status, 404);
+  const changes = await get('/api/history?project=sample&version=1.1.0');
+  assert.deepEqual(changes.body.map((e) => e.path).sort(), ['sample/guide.md', 'sample/sub/page.md']);
+  const byCommit = await get(`/api/history?project=sample&commit=${c.fourth.slice(0, 8)}`);
+  assert.deepEqual(byCommit.body.map((e) => [e.path, e.event]), [['sample/old.md', 'delete']]);
+});
+
+test('works with SHA-256 repositories', async () => {
+  assert.equal(c.sha256.length, 64);
+  const { body } = await get('/api/history?path=sha256/README.md');
+  assert.equal(body.versions[0].commit, c.sha256);
+  assert.match((await get(`/api/raw/sha256/README.md?rev=${c.sha256}`)).body, /Two five six/);
+});
+
+test('write API is gone', async () => {
+  const r = await fetch(`${base}/api/raw/sample/new.md`, { method: 'PUT', headers: { Authorization: `Bearer ${TOKEN}` }, body: '# x' });
+  assert.equal(r.status, 405);
+});
+
+test('sync needs the token or a valid webhook signature', async () => {
+  assert.equal((await sync({})).status, 401);
+  assert.equal((await sync({ Authorization: 'Bearer wrong' })).status, 401);
+  const payload = JSON.stringify({ repository: { full_name: 'nobody/else' } });
+  const bad = { 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) };
+  assert.equal((await sync(bad, payload)).status, 401);
+  assert.equal((await sync({}, '', '?project=sample')).status, 401);
+});
+
+test('sync picks up new commits, by token and by signed webhook', async () => {
+  write('docs/new.md', '# New page\n');
+  const added = commit('Add new page');
+  const r = await sync();
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.synced.find((s) => s.project === 'sample'), { project: 'sample', commit: added, changed: 1 });
+  assert.equal((await get('/api/page?path=sample/new')).status, 200);
+
+  write('docs/new.md', '# New page\n\nEdited.\n');
+  const edited = commit('Edit new page');
+  const payload = JSON.stringify({ repository: { full_name: 'x/y' } });
+  const sig = 'sha256=' + crypto.createHmac('sha256', TOKEN).update(payload).digest('hex');
+  const hook = await sync({ 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': sig, 'Content-Type': 'application/json' }, payload, '?project=sample');
+  assert.equal(hook.status, 200);
+  assert.equal(hook.body.synced[0].commit, edited);
+  assert.match((await get('/api/raw/sample/new.md')).body, /Edited/);
+  assert.equal((await sync(undefined, '', '?project=nope')).status, 404);
 });
