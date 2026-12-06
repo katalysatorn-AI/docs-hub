@@ -55,7 +55,7 @@ Only `app/` is code. Content in `data/` is mounted, never baked into the image.
 
 ## License
 
-docs-hub is source-available under the [docs-hub Noncommercial License 1.0.0](LICENSE.md).
+docs-hub is source-available under the [Katalysatorn Noncommercial License 1.0.0](LICENSE.md).
 
 - **Free:** personal use, hobby projects, study and research, and use by charities, schools and other educational institutions, and public research organizations.
 - **Needs a paid license:** any commercial use, including use by or for a business, and any use by government bodies or agencies.
