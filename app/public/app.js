@@ -5,7 +5,7 @@ const main = $('#main'), sidebar = $('#sidebar'), toc = $('#toc'), crumbs = $('#
 const searchBox = $('#search'), live = $('#live'), toastEl = $('#toast');
 
 // v: release being browsed (?v=1.0), versions: releases the project has docs for.
-const state = { project: null, tree: null, page: null, notFound: null, closedDirs: new Set(), v: null, versions: [] };
+const state = { me: { signIn: false, user: null }, project: null, tree: null, page: null, notFound: null, closedDirs: new Set(), v: null, versions: [] };
 
 // ---------- utils ----------
 const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
@@ -116,7 +116,7 @@ async function showHome() {
     <h1>Projects</h1>
     ${projects.length ? `<div class="cards">${projects.map((p) => `
       <a class="card" href="/p/${enc(p.name)}">
-        <h3>${esc(p.title)}</h3>
+        <h3>${esc(p.title)}${p.private ? ' <span class="badge private" title="Only visible when signed in">private</span>' : ''}</h3>
         ${p.title !== p.name ? `<code>${esc(p.name)}</code>` : ''}
         <p>${esc(p.description)}</p>
         <small>${p.version ? `${esc(vLabel(p.version))} · ` : ''}${p.pages} page${p.pages === 1 ? '' : 's'} · updated ${ago(p.updated)}</small>
@@ -181,7 +181,7 @@ async function showPage(p, { keepScroll = false } = {}) {
     if (e.status !== 404) throw e;
     state.page = null; state.notFound = p;
     toc.innerHTML = ''; renderCrumbs(p); markActive();
-    main.innerHTML = `<h1>Not found</h1><p><code>${esc(p)}</code> doesn't exist (yet).</p>`;
+    main.innerHTML = `<h1>Not found</h1><p><code>${esc(p)}</code> doesn't exist (yet).</p>${signInHint()}`;
     const h = /\.(md|markdown)$/i.test(p) ? await api('/api/history?path=' + encodeURIComponent(p)).catch(() => null) : null;
     if (h?.versions.length && state.notFound === p) {
       main.insertAdjacentHTML('beforeend', `<p>It was deleted ${ago(h.versions[0].ts)}. <a href="/p/${enc(p)}?history">See its history</a>.</p>`);
@@ -513,6 +513,21 @@ function onChange(paths) {
   }
 }
 
+const loginHref = () => '/auth/login?return=' + encodeURIComponent(location.pathname + location.search);
+
+/** On a not-found page: private projects need sign-in, so offer it to signed-out readers. */
+const signInHint = () => (state.me.signIn && !state.me.user
+  ? `<p>If this is a private project, <a href="${esc(loginHref())}">sign in</a> to see it.</p>` : '');
+
+async function loadMe() {
+  state.me = await api('/api/me').catch(() => state.me);
+  const el = $('#account');
+  const { signIn, user } = state.me;
+  el.innerHTML = user
+    ? `<span title="${esc(user.email || '')}">${esc(user.name)}</span> <a href="/auth/logout">Sign out</a>`
+    : signIn ? `<a href="${esc(loginHref())}" id="signin">Sign in</a>` : '';
+}
+
 function connect() {
   const es = new EventSource('/api/events');
   es.onopen = () => { live.classList.add('on'); live.title = 'Live updates: connected'; };
@@ -539,6 +554,8 @@ document.addEventListener('click', (e) => {
 });
 
 window.addEventListener('popstate', () => route());
+// The sign-in link returns to the page the reader is on now, not the one it was drawn on.
+document.addEventListener('click', (e) => { const a = e.target.closest('#signin'); if (a) a.href = loginHref(); }, true);
 
 let searchTimer;
 searchBox.addEventListener('input', () => {
@@ -558,4 +575,4 @@ document.addEventListener('keydown', (e) => {
 $('#menu').onclick = () => document.body.classList.toggle('nav-open');
 
 connect();
-route();
+loadMe().finally(route);

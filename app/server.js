@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { Marked } from 'marked';
 import { markedHighlight } from 'marked-highlight';
 import hljs from 'highlight.js';
+import { createAuth } from './auth.js';
 
 // Each project's docs live in its own git repo, under docs/ (configurable per project).
 // docs-hub keeps a bare clone of every repo listed in <DATA_DIR>/projects.json and serves
@@ -26,6 +27,12 @@ const HLJS_STYLES = path.join(MODULES, 'highlight.js/styles');
 const INDEX_NAMES = ['readme.md', 'index.md'];
 const REV_RE = /^[0-9a-f]{7,64}$/; // SHA-1 or SHA-256 repos
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+// OpenID Connect sign-in. Unset OIDC_ISSUER = no sign-in, and private projects are API-token only.
+const AUTH = createAuth({
+  issuer: process.env.OIDC_ISSUER, clientId: process.env.OIDC_CLIENT_ID, clientSecret: process.env.OIDC_CLIENT_SECRET,
+  publicUrl: process.env.PUBLIC_URL, scopes: process.env.OIDC_SCOPES, secret: process.env.SESSION_SECRET,
+  allowedUsers: (process.env.OIDC_ALLOWED_USERS || '').split(','), sessionHours: Number(process.env.SESSION_HOURS) || 168,
+});
 
 const marked = new Marked(
   markedHighlight({
@@ -153,7 +160,7 @@ function cmpVersion(a, b) {
 
 // ---------- git ----------
 // Git runs with no user or system config, never prompts, and never sees the server's tokens.
-const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|SECRET/i.test(k)));
+const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|SECRET|OIDC/i.test(k)));
 Object.assign(GIT_ENV, {
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', HOME: '/tmp', LC_ALL: 'C',
 });
@@ -225,7 +232,7 @@ async function readConfig() {
       console.error('projects.json: skipping invalid entry', JSON.stringify(e.name ?? null));
       continue;
     }
-    out.push({ name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir });
+    out.push({ name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir, private: e.private === true });
   }
   return out;
 }
@@ -241,7 +248,7 @@ async function loadConfig() {
   for (const name of projects.keys()) if (!names.has(name)) projects.delete(name);
   for (const c of list) {
     const cur = projects.get(c.name);
-    if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) continue;
+    if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) { cur.private = c.private; continue; }
     const p = { ...c, gitDir: path.join(REPOS, `${c.name}.git`), head: null, files: new Map(), md: new Map(),
       byPath: new Map(), entries: [], tags: [], version: null, updated: 0, queue: Promise.resolve() };
     projects.set(c.name, p);
@@ -399,14 +406,23 @@ function lastChange(p, rest) {
   return p.byPath.get(rest)?.find((e) => e.rev) ?? null;
 }
 
-function listProjects() {
-  return [...projects.values()].filter((p) => p.head).map((p) => {
+const isTrue = (v) => /^(true|yes|1)$/i.test(String(v ?? '').trim());
+
+/** Private: `"private": true` in projects.json, or `private: true` in the frontmatter of the docs README. */
+function isPrivate(p) {
+  if (p.private) return true;
+  const idx = findIndex(p.files, '');
+  return !!idx && isTrue(splitFrontmatter(p.md.get(idx) ?? '').meta.private);
+}
+
+function listProjects(signedIn) {
+  return [...projects.values()].filter((p) => p.head && (signedIn || !isPrivate(p))).map((p) => {
     const idx = findIndex(p.files, '');
     const src = idx ? p.md.get(idx) ?? '' : '';
     const { meta, body } = splitFrontmatter(src);
     return {
       name: p.name, title: idx ? titleOf(src, p.name) : p.name, description: meta.description || firstParagraph(body),
-      pages: pageCount(p), updated: p.updated, version: p.version, commit: p.head,
+      pages: pageCount(p), updated: p.updated, version: p.version, commit: p.head, private: isPrivate(p),
     };
   }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
@@ -514,12 +530,12 @@ function listVersions(name) {
     .sort((a, b) => cmpVersion(b.version, a.version));
 }
 
-function search(q, project) {
+function search(q, project, signedIn) {
   q = q.trim().toLowerCase();
   if (!q) return [];
   const results = [];
   for (const p of projects.values()) {
-    if (project && p.name !== project) continue;
+    if ((project && p.name !== project) || (!signedIn && isPrivate(p))) continue;
     for (const [f, src] of p.md) {
       const rel = `${p.name}/${f}`;
       const lower = src.toLowerCase();
@@ -555,10 +571,22 @@ const safeEqual = (a, b) => {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
 
+const hasToken = (req) => !!TOKEN && safeEqual(req.headers.authorization || '', `Bearer ${TOKEN}`);
+
+/** Signed in through OIDC, or holding the API token: may read private projects. */
+const canReadPrivate = (req) => hasToken(req) || !!AUTH?.user(req);
+
+/** Answer 404 (not 401, so private project names do not leak) if a private project is out of reach. */
+function hiddenFrom(req, rel) {
+  const name = String(rel ?? '').replace(/\\/g, '/').split('/').find(Boolean);
+  const p = name && projects.get(name);
+  return !!p && isPrivate(p) && !canReadPrivate(req);
+}
+
 /** Bearer API_TOKEN, or a GitHub webhook signed with API_TOKEN as its secret. Fails closed with no token. */
 function authorized(req, body) {
   if (!TOKEN) return false;
-  if (safeEqual(req.headers.authorization || '', `Bearer ${TOKEN}`)) return true;
+  if (hasToken(req)) return true;
   const sig = req.headers['x-hub-signature-256'];
   return !!sig && safeEqual(sig, 'sha256=' + crypto.createHmac('sha256', TOKEN).update(body).digest('hex'));
 }
@@ -590,7 +618,7 @@ async function handleRaw(req, res, rel, url) {
     return send(res, 405, { error: 'read-only: docs live in each project repo under docs/; commit changes there' });
   }
   const s = splitPath(rel);
-  if (!s?.project.head || !isMd(s.rest)) return send(res, 404, { error: 'not found' });
+  if (!s?.project.head || !isMd(s.rest) || hiddenFrom(req, rel)) return send(res, 404, { error: 'not found' });
   const version = url.searchParams.get('version');
   if (version != null) {
     const hit = await readAtVersion(rel, version);
@@ -635,12 +663,15 @@ function serveStatic(res, rel) {
 }
 
 // ---------- live updates (SSE) ----------
-const clients = new Set();
+const clients = new Map(); // response -> may see private projects
 
 function notify(paths) {
   if (!paths.length) return;
-  const msg = `data: ${JSON.stringify({ paths })}\n\n`;
-  for (const c of clients) c.write(msg);
+  // Clients that may not read private projects never hear about their files.
+  const pub = paths.filter((x) => { const p = projects.get(x.split('/')[0]); return p && !isPrivate(p); });
+  const all = `data: ${JSON.stringify({ paths })}\n\n`;
+  const some = `data: ${JSON.stringify({ paths: pub })}\n\n`;
+  for (const [c, full] of clients) if (full) c.write(all); else if (pub.length) c.write(some);
 }
 
 function sse(req, res) {
@@ -649,10 +680,10 @@ function sse(req, res) {
     Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
   });
   res.write('retry: 2000\n\n');
-  clients.add(res);
+  clients.set(res, canReadPrivate(req));
   req.on('close', () => clients.delete(res));
 }
-setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000).unref();
+setInterval(() => { for (const c of clients.keys()) c.write(': ping\n\n'); }, 25000).unref();
 
 // ---------- router ----------
 const server = http.createServer(async (req, res) => {
@@ -664,12 +695,25 @@ const server = http.createServer(async (req, res) => {
     const q = (k) => url.searchParams.get(k);
 
     if (p === '/healthz') return send(res, 200, { ok: true });
+    if (p === '/auth/login' || p === '/auth/callback' || p === '/auth/logout') {
+      if (!AUTH) return send(res, 404, { error: 'sign-in is not configured' });
+      if (p === '/auth/login') return await AUTH.login(req, res, q('return'));
+      if (p === '/auth/callback') return await AUTH.callback(req, res, url);
+      return AUTH.logout(req, res);
+    }
     if (p === '/api/sync') return await handleSync(req, res, url);
     if (p.startsWith('/api/raw/')) return await handleRaw(req, res, p.slice('/api/raw/'.length), url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'method not allowed' });
 
     if (p === '/api/events') return sse(req, res);
-    if (p === '/api/projects') return send(res, 200, listProjects());
+    if (p === '/api/me') {
+      const u = AUTH?.user(req);
+      return send(res, 200, { signIn: !!AUTH, user: u ? { name: u.name, email: u.email } : null });
+    }
+    if (p === '/api/projects') return send(res, 200, listProjects(canReadPrivate(req)));
+    if (p === '/api/search') return send(res, 200, search(q('q') || '', q('project'), canReadPrivate(req)));
+    // Every other endpoint reads one project, named by ?project= or the first segment of ?path=.
+    if (p.startsWith('/api/') && hiddenFrom(req, q('project') || q('path'))) return send(res, 404, { error: 'not found' });
     if (p === '/api/tree') {
       const proj = projects.get(q('project') || '');
       if (!proj?.head) return send(res, 400, { error: 'missing or invalid ?project=' });
@@ -695,9 +739,11 @@ const server = http.createServer(async (req, res) => {
       const v = q('project') && listVersions(q('project'));
       return v ? send(res, 200, v) : send(res, 400, { error: 'missing or invalid ?project=' });
     }
-    if (p === '/api/search') return send(res, 200, search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
-    if (p.startsWith('/files/')) return await serveDocFile(res, p.slice('/files/'.length));
+    if (p.startsWith('/files/')) {
+      const rel = p.slice('/files/'.length);
+      return hiddenFrom(req, rel) ? send(res, 404, { error: 'not found' }) : await serveDocFile(res, rel);
+    }
     if (p.startsWith('/static/')) return await serveStatic(res, p.slice('/static/'.length));
     return await serveFile(res, path.join(PUBLIC, 'index.html'), MIME['.html']); // SPA routes: /, /p/..., /search
   } catch (e) {

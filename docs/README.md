@@ -55,6 +55,7 @@ List the project in `projects.json` in the data folder (mounted at `/data` in th
 | `repo` | *(required)* | HTTPS clone URL |
 | `branch` | `main` | Branch whose docs are shown |
 | `dir` | `docs` | Folder in the repository that holds the docs |
+| `private` | `false` | Show the project only to signed-in readers and API-token holders. See [Private projects](#private-projects) |
 
 docs-hub rereads `projects.json` on every sync, so a new project appears at the next sync without a restart.
 For private GitHub repositories, set `GIT_TOKEN` to a fine-grained token with read-only **Contents** access to them.
@@ -100,6 +101,7 @@ There is no write API: docs change only through commits, so their history matche
 | `GET` | `/api/versions?project=NAME` | Releases with doc changes, newest first |
 | `GET` | `/api/page?path=<project>/<path>&version=1.0.0` | A page as it was in a release |
 | `GET` | `/api/raw/<project>/<path>.md?version=1.0.0` | Raw markdown of a page in a release |
+| `GET` | `/api/me` | Whether sign-in is configured, and the signed-in user |
 | `POST` | `/api/sync[?project=NAME]` | Fetch the repositories now. Needs `Authorization: Bearer <API_TOKEN>` or a GitHub webhook signed with it |
 
 ### History and releases
@@ -110,6 +112,51 @@ There is no write API: docs change only through commits, so their history matche
 - **Browsing an older release:** once a project has release tags, a **Version** dropdown appears in its sidebar. Pick `1.0.0` and every page shows as it was at tag `v1.0.0`. The URL is `/p/<project>/<page>?v=1.0.0`. Pages added later show "Not in v1.0.0".
 
 Nothing needs to be stamped in the docs: no `version:` or `commit:` frontmatter. Tag releases in git as usual.
+
+### Private projects
+
+Set `"private": true` on the project in `projects.json`, or add `private: true` to the frontmatter of its `docs/README.md`, to hide the project from readers who are not signed in:
+
+```markdown
+---
+private: true
+---
+
+# My Project
+```
+
+A private project is left out of the project list, search and live updates.
+Its pages, files, history and releases answer `404 Not found` to everyone else, so its name does not leak.
+Two kinds of reader can see it:
+
+- people signed in to the web UI through OpenID Connect (the **Sign in** link in the top bar), and
+- API clients that send `Authorization: Bearer <API_TOKEN>`.
+
+Without OpenID Connect configured, nobody can sign in, so private projects are only reachable with the API token.
+Mark every project whose repository is private as private. docs-hub never shows the rest of the repository, but the docs themselves are public unless you do.
+
+### Sign-in with OpenID Connect
+
+docs-hub signs readers in with any OpenID Connect provider (Keycloak, Authentik, Authelia, Zitadel, Google, ...).
+It uses the authorization code flow with PKCE, and keeps the session in a signed, HttpOnly cookie.
+
+1. Register a client at your provider. Set its redirect URI to `<PUBLIC_URL>/auth/callback`, for example `https://docs.example.com/auth/callback`.
+2. Set these variables on the container:
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `OIDC_ISSUER` | yes | Issuer URL, for example `https://id.example.com/realms/main`. docs-hub reads `<issuer>/.well-known/openid-configuration` |
+| `OIDC_CLIENT_ID` | yes | Client ID |
+| `OIDC_CLIENT_SECRET` | for confidential clients | Client secret. Leave it empty for a public client |
+| `PUBLIC_URL` | yes | The URL readers open docs-hub at, for example `https://docs.example.com` or `http://localhost:3200` |
+| `SESSION_SECRET` | recommended | Long random string that signs session cookies (`openssl rand -hex 32`). If it is unset, a new one is made at every start and everyone is signed out |
+| `OIDC_ALLOWED_USERS` | no | Comma-separated emails or subject IDs that may sign in. If it is unset, every account the provider signs in may read private projects |
+| `OIDC_SCOPES` | no | Default `openid profile email` |
+| `SESSION_HOURS` | no | How long a sign-in lasts. Default `168` (7 days) |
+
+Sign-in is off while `OIDC_ISSUER`, `OIDC_CLIENT_ID` or `PUBLIC_URL` is unset.
+With an `https://` `PUBLIC_URL`, cookies are marked `Secure`.
+If your provider lets anyone create an account, set `OIDC_ALLOWED_USERS`.
 
 ### Conventions
 

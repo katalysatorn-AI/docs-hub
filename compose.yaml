@@ -28,6 +28,14 @@ services:
       - GIT_TOKEN_HOST=${GIT_TOKEN_HOST:-github.com}
       # Fetch every repo this often, as a fallback for missed sync calls. 0 = only at start and on /api/sync.
       - SYNC_INTERVAL_MIN=${SYNC_INTERVAL_MIN:-15}
+      # Sign-in with OpenID Connect, so readers can see private projects.
+      # Unset OIDC_ISSUER = no sign-in. Redirect URI to register: ${PUBLIC_URL}/auth/callback
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - OIDC_ALLOWED_USERS=${OIDC_ALLOWED_USERS:-}
     volumes:
       # projects.json (which repos to serve) and repos/ (the bare clones docs-hub keeps).
       - ./data:/data

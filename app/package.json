@@ -3,13 +3,13 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
     "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "marked": "^15.0.12",
     "marked-highlight": "^2.2.1"
-  },
-  "scripts": {
-    "test": "node --test test/*.test.js"
   }
 }
