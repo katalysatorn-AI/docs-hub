@@ -55,7 +55,8 @@ List the project in `projects.json` in the data folder (mounted at `/data` in th
 | `repo` | *(required)* | HTTPS clone URL |
 | `branch` | `main` | Branch whose docs are shown |
 | `dir` | `docs` | Folder in the repository that holds the docs |
-| `private` | `false` | Show the project only to signed-in readers and API-token holders. See [Private projects](#private-projects) |
+| `private` | *(follow GitHub)* | `true` hides the project from readers who are not signed in, `false` shows it. Left out, it follows the GitHub repo. See [Private projects](#private-projects) |
+| `github` | from `repo` | `owner/name` of the GitHub repo whose visibility the project follows, if `repo` is not a `github.com` URL |
 
 docs-hub rereads `projects.json` on every sync, so a new project appears at the next sync without a restart.
 For private GitHub repositories, set `GIT_TOKEN` to a fine-grained token with read-only **Contents** access to them.
@@ -80,7 +81,7 @@ curl -fsS -X POST -H "Authorization: Bearer $DOCS_HUB_TOKEN" "$DOCS_HUB_URL/api/
 ```
 
 **GitHub webhook:** in the repository settings, add a webhook with payload URL `https://docs.example.com/api/sync`,
-content type `application/json`, the API token as its **secret**, and only the `push` event.
+content type `application/json`, the API token as its **secret**, and the **Pushes** and **Repository** events.
 docs-hub checks the signature and syncs every project that uses that repository.
 
 There is no write API: docs change only through commits, so their history matches the code's.
@@ -115,7 +116,13 @@ Nothing needs to be stamped in the docs: no `version:` or `commit:` frontmatter.
 
 ### Private projects
 
-Set `"private": true` on the project in `projects.json`, or add `private: true` to the frontmatter of its `docs/README.md`, to hide the project from readers who are not signed in:
+A project's docs are **private when its GitHub repository is private**. docs-hub asks GitHub (with `GIT_TOKEN`) at every sync,
+and a signed webhook applies a change right away: add the **Repository** event to the webhook to catch a repo made private or public.
+While docs-hub does not know yet (GitHub unreachable, or the repo not found), a GitHub-hosted project counts as private.
+Projects whose repo is not on GitHub are public unless marked.
+
+To override, set `"private": true` or `"private": false` on the project in `projects.json`.
+You can also add `private: true` to the frontmatter of its `docs/README.md`; that always makes it private:
 
 ```markdown
 ---
@@ -133,7 +140,7 @@ Two kinds of reader can see it:
 - API clients that send `Authorization: Bearer <API_TOKEN>`.
 
 Without OpenID Connect configured, nobody can sign in, so private projects are only reachable with the API token.
-Mark every project whose repository is private as private. docs-hub never shows the rest of the repository, but the docs themselves are public unless you do.
+docs-hub never shows anything outside `docs/`, even for public projects.
 
 ### Sign-in with OpenID Connect
 
