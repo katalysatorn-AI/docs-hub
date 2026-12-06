@@ -24,7 +24,7 @@ const PUBLIC = path.join(import.meta.dirname, 'public');
 const MODULES = path.join(import.meta.dirname, 'node_modules');
 const HLJS_STYLES = path.join(MODULES, 'highlight.js/styles');
 const INDEX_NAMES = ['readme.md', 'index.md'];
-const REV_RE = /^[0-9a-f]{7,40}$/;
+const REV_RE = /^[0-9a-f]{7,64}$/; // SHA-1 or SHA-256 repos
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 const marked = new Marked(
@@ -160,7 +160,7 @@ Object.assign(GIT_ENV, {
 
 function git(gitDir, args, { buffer = false, input } = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile('git', ['-c', 'core.quotePath=false', '--git-dir', gitDir, ...args], {
+    const child = execFile('git', ['-c', 'core.quotePath=false', ...(gitDir ? ['--git-dir', gitDir] : []), ...args], {
       env: GIT_ENV, encoding: buffer ? 'buffer' : 'utf8', maxBuffer: 256 * 1024 * 1024,
     }, (err, stdout, stderr) => (err ? reject(Object.assign(err, { stderr: String(stderr) })) : resolve(stdout)));
     if (input !== undefined) child.stdin.end(input);
@@ -311,7 +311,9 @@ function syncProject(p) {
   const run = p.queue.then(async () => {
     await fsp.mkdir(REPOS, { recursive: true });
     if (!await fsp.stat(path.join(p.gitDir, 'HEAD')).catch(() => null)) {
-      await git(p.gitDir, ['init', '--quiet', '--bare']);
+      // clone (not init) so the clone gets the repo's object format (SHA-1 or SHA-256).
+      await fsp.rm(p.gitDir, { recursive: true, force: true });
+      await git(null, [...authArgs(p.repo), 'clone', '--quiet', '--bare', '--no-tags', '--single-branch', '--branch', p.branch, p.repo, p.gitDir]);
     }
     const before = p.head;
     const oldFiles = p.files;

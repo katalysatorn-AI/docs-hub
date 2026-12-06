@@ -11,6 +11,7 @@ import path from 'node:path';
 const TOKEN = 'test-token';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-hub-test-'));
 const repo = path.join(tmp, 'repo');
+const repo256 = path.join(tmp, 'repo256');
 const data = path.join(tmp, 'data');
 let server, base;
 
@@ -64,8 +65,15 @@ before(async () => {
   fs.rmSync(path.join(repo, 'docs/old.md'));
   c.fourth = commit('Remove old page');
 
+  execFileSync('git', ['init', '-q', '-b', 'main', '--object-format=sha256', repo256], { env });
+  fs.mkdirSync(path.join(repo256, 'docs'));
+  fs.writeFileSync(path.join(repo256, 'docs/README.md'), '# Two five six\n');
+  execFileSync('git', ['-C', repo256, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'add', '-A'], { env });
+  execFileSync('git', ['-C', repo256, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'docs'], { env });
+  c.sha256 = execFileSync('git', ['-C', repo256, 'rev-parse', 'HEAD'], { env, encoding: 'utf8' }).trim();
+
   fs.mkdirSync(data);
-  fs.writeFileSync(path.join(data, 'projects.json'), JSON.stringify({ projects: [{ name: 'sample', repo, branch: 'main' }] }));
+  fs.writeFileSync(path.join(data, 'projects.json'), JSON.stringify({ projects: [{ name: 'sample', repo, branch: 'main' }, { name: 'sha256', repo: repo256 }] }));
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
   server = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'server.js')], {
@@ -73,7 +81,7 @@ before(async () => {
   });
   for (let i = 0; i < 100; i++) {
     const r = await get('/api/projects').catch(() => null);
-    if (r?.body?.length) return;
+    if (r?.body?.length === 2) return;
     await new Promise((res) => setTimeout(res, 100));
   }
   throw new Error('server did not come up with the sample project');
@@ -86,8 +94,7 @@ after(() => {
 
 test('lists the project from its docs README, with latest release and head commit', async () => {
   const { body } = await get('/api/projects');
-  assert.equal(body.length, 1);
-  assert.equal(body[0].name, 'sample');
+  assert.deepEqual(body.map((p) => p.name), ['sample', 'sha256']);
   assert.equal(body[0].title, 'Sample');
   assert.equal(body[0].description, 'Sample project summary.');
   assert.equal(body[0].pages, 3);
@@ -122,6 +129,7 @@ test('never serves anything outside docs/', async () => {
   }
   const search = await get('/api/search?q=do-not-serve');
   assert.deepEqual(search.body, []);
+  assert.equal((await get('/api/search?q=do-not-serve&project=sample')).body.length, 0);
 });
 
 test('serves images from docs/ with a sandboxing CSP for SVG', async () => {
@@ -164,6 +172,13 @@ test('release views read the docs at each tag', async () => {
   assert.deepEqual(byCommit.body.map((e) => [e.path, e.event]), [['sample/old.md', 'delete']]);
 });
 
+test('works with SHA-256 repositories', async () => {
+  assert.equal(c.sha256.length, 64);
+  const { body } = await get('/api/history?path=sha256/README.md');
+  assert.equal(body.versions[0].commit, c.sha256);
+  assert.match((await get(`/api/raw/sha256/README.md?rev=${c.sha256}`)).body, /Two five six/);
+});
+
 test('write API is gone', async () => {
   const r = await fetch(`${base}/api/raw/sample/new.md`, { method: 'PUT', headers: { Authorization: `Bearer ${TOKEN}` }, body: '# x' });
   assert.equal(r.status, 405);
@@ -183,7 +198,7 @@ test('sync picks up new commits, by token and by signed webhook', async () => {
   const added = commit('Add new page');
   const r = await sync();
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.synced, [{ project: 'sample', commit: added, changed: 1 }]);
+  assert.deepEqual(r.body.synced.find((s) => s.project === 'sample'), { project: 'sample', commit: added, changed: 1 });
   assert.equal((await get('/api/page?path=sample/new')).status, 200);
 
   write('docs/new.md', '# New page\n\nEdited.\n');
