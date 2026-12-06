@@ -14,7 +14,6 @@ Only `app/` is code. Everything else in the repository is configuration, docs or
 | `app/test/` | `node --test` suites: server, private projects, GitHub visibility, auth |
 | `app/Dockerfile` | The image |
 | `compose.yaml`, `.env.example`, `projects.example.json` | Example deployment |
-| `scripts/auto-update.sh` | Pulls the image and recreates the container when it changed |
 | `.github/workflows/docker.yml` | Builds and publishes the image |
 
 `server.js` is split into sections with `// ---------- name ----------` comments: helpers, git, projects, pages, serving, live updates (SSE), router.

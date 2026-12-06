@@ -69,4 +69,4 @@ Images are published to `ghcr.io/katalysatorn/docs-hub` for amd64 and arm64.
 docker compose pull && docker compose up -d
 ```
 
-To update automatically, run that from cron, or a script that recreates the container only when the image changed (the repository has one in `scripts/auto-update.sh`).
+To update automatically, use an updater that follows container labels: `compose.yaml` labels the container `autoupdate.enable=true` (set `DOCS_AUTOUPDATE=false` in `.env` to turn that off).
