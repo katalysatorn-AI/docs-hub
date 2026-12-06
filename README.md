@@ -49,7 +49,12 @@ Options (set in `.env`):
 |---|---|---|
 | `API_TOKEN` | *(empty)* | Required for API writes (`PUT`/`DELETE`) as `Authorization: Bearer <token>`. If it is unset, the API is read-only. The web UI is always read-only. |
 | `HISTORY` | `1` | Keep every version of each page in `data/.history/`. Set to `0` to turn history off |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`, `SESSION_SECRET`, `OIDC_ALLOWED_USERS` | *(empty)* | Sign-in with OpenID Connect, so readers can see private projects. See [Private projects](data/docs-hub/README.md#private-projects) |
 | `POLL_INTERVAL_MS` | `0` | Poll for changes instead of using inotify. Only needed for mounts without inotify, such as `/mnt/c/...` on WSL |
+
+Projects with `private: true` in their `README.md` frontmatter are only shown to signed-in readers and API-token holders.
+
+Run the tests with `cd app && npm test` (Node 22).
 
 Only `app/` is code. Content in `data/` is mounted, never baked into the image.
 

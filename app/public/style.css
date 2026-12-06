@@ -185,3 +185,7 @@ mark { background: color-mix(in srgb, #f2cc60 60%, transparent); color: inherit;
   #search { width: 140px; }
   #crumbs { display: none; }
 }
+
+.account { font-size: 13px; color: var(--muted); white-space: nowrap; flex: none; }
+.account:empty { display: none; }
+.badge.private { font-size: 11px; line-height: 18px; vertical-align: middle; font-weight: normal; }

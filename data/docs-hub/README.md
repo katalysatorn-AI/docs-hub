@@ -65,6 +65,7 @@ $EDITOR /opt/stacks/docs/data/my-project/README.md
 | `GET` | `/api/versions?project=NAME` | Releases the project has docs for, newest first |
 | `GET` | `/api/page?path=<project>/<path>&version=1.0.0` | A page as it was for a release |
 | `GET` | `/api/raw/<project>/<path>.md?version=1.0.0` | Raw markdown of a page for a release |
+| `GET` | `/api/me` | Whether sign-in is configured, and the signed-in user |
 
 ```bash
 # create / update a page
@@ -122,6 +123,51 @@ Pages added later show "Not in v1.0.0"; pages deleted later still show for 1.0.0
 History lives in `<docs>/.history/` (hidden, never served directly).
 Set `HISTORY=0` to turn it off. Delete `.history/` to drop all history.
 
+### Private projects
+
+Add `private: true` to the frontmatter of a project's top-level `README.md` to hide the project from readers who are not signed in:
+
+```markdown
+---
+private: true
+---
+
+# My Project
+```
+
+A private project is left out of the project list, search and live updates.
+Its pages, files, history and releases answer `404 Not found` to everyone else, so its name does not leak.
+Two kinds of reader can see it:
+
+- people signed in to the web UI through OpenID Connect (the **Sign in** link in the top bar), and
+- API clients that send `Authorization: Bearer <API_TOKEN>`, on reads as well as writes.
+
+Without OpenID Connect configured, nobody can sign in, so private projects are only reachable with the API token.
+If the project's `README.md` is deleted, the project is no longer private.
+
+### Sign-in with OpenID Connect
+
+docs-hub signs readers in with any OpenID Connect provider (Keycloak, Authentik, Authelia, Zitadel, Google, ...).
+It uses the authorization code flow with PKCE, and keeps the session in a signed, HttpOnly cookie.
+
+1. Register a client at your provider. Set its redirect URI to `<PUBLIC_URL>/auth/callback`, for example `https://docs.example.com/auth/callback`.
+2. Set these variables on the container:
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `OIDC_ISSUER` | yes | Issuer URL, for example `https://id.example.com/realms/main`. docs-hub reads `<issuer>/.well-known/openid-configuration` |
+| `OIDC_CLIENT_ID` | yes | Client ID |
+| `OIDC_CLIENT_SECRET` | for confidential clients | Client secret. Leave it empty for a public client |
+| `PUBLIC_URL` | yes | The URL readers open docs-hub at, for example `https://docs.example.com` or `http://localhost:3200` |
+| `SESSION_SECRET` | recommended | Long random string that signs session cookies (`openssl rand -hex 32`). If it is unset, a new one is made at every start and everyone is signed out |
+| `OIDC_ALLOWED_USERS` | no | Comma-separated emails or subject IDs that may sign in. If it is unset, every account the provider signs in may read private projects |
+| `OIDC_SCOPES` | no | Default `openid profile email` |
+| `SESSION_HOURS` | no | How long a sign-in lasts. Default `168` (7 days) |
+
+Sign-in is off while `OIDC_ISSUER`, `OIDC_CLIENT_ID` or `PUBLIC_URL` is unset.
+With an `https://` `PUBLIC_URL`, cookies are marked `Secure`.
+If your provider lets anyone create an account, set `OIDC_ALLOWED_USERS`.
+
 ### Conventions
 
 1. Use one project folder per repository or service, with a lowercase-kebab-case name.
@@ -129,7 +175,8 @@ Set `HISTORY=0` to turn it off. Delete `.history/` to drop all history.
 3. Link between pages with **relative** links: `[setup](setup.md)`, `[db](architecture/database.md)`.
 4. Update existing pages instead of creating near-duplicates. Read the tree first (`ls -R` or `/api/tree`).
 5. Keep images next to the docs, for example in `images/`, and reference them relatively.
-6. When a project describes a codebase, set `version:` (if it has releases) and `commit:` in the project `README.md` frontmatter. Bump them before you update pages for a new release.
+6. Mark a project `private: true` when its source repository is private. See [Private projects](#private-projects).
+7. When a project describes a codebase, set `version:` (if it has releases) and `commit:` in the project `README.md` frontmatter. Bump them before you update pages for a new release.
 
 ## Markdown features
 
