@@ -27,6 +27,14 @@ services:
       - HISTORY=${HISTORY:-1}
       # Set to e.g. 1000 to poll instead of inotify (only needed on mounts without inotify, like /mnt/c).
       - POLL_INTERVAL_MS=${POLL_INTERVAL_MS:-0}
+      # Sign-in with OpenID Connect, so readers can see projects marked `private: true`.
+      # Unset OIDC_ISSUER = no sign-in. Redirect URI to register: ${PUBLIC_URL}/auth/callback
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - OIDC_ALLOWED_USERS=${OIDC_ALLOWED_USERS:-}
     volumes:
       - ./data:/docs
     ports:

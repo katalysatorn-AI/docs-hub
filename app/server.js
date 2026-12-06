@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Marked } from 'marked';
 import { markedHighlight } from 'marked-highlight';
 import hljs from 'highlight.js';
+import { createAuth } from './auth.js';
 
 const DOCS = path.resolve(process.env.DOCS_DIR || '/docs');
 const PORT = Number(process.env.PORT) || 3000;
@@ -19,6 +20,12 @@ const INDEX_NAMES = ['readme.md', 'index.md'];
 // Page history: every saved version of a .md file is kept under <docs>/.history (HISTORY=0 turns it off).
 let HISTORY = process.env.HISTORY !== '0';
 const REV_RE = /^[0-9a-f]{16}$/;
+// OpenID Connect sign-in. Unset OIDC_ISSUER = no sign-in, and private projects are API-token only.
+const AUTH = createAuth({
+  issuer: process.env.OIDC_ISSUER, clientId: process.env.OIDC_CLIENT_ID, clientSecret: process.env.OIDC_CLIENT_SECRET,
+  publicUrl: process.env.PUBLIC_URL, scopes: process.env.OIDC_SCOPES, secret: process.env.SESSION_SECRET,
+  allowedUsers: (process.env.OIDC_ALLOWED_USERS || '').split(','), sessionHours: Number(process.env.SESSION_HOURS) || 168,
+});
 
 const marked = new Marked(
   markedHighlight({
@@ -167,7 +174,7 @@ async function findIndex(absDir) {
 }
 
 // ---------- API logic ----------
-async function listProjects() {
+async function listProjects(signedIn) {
   const entries = await fsp.readdir(REAL_DOCS, { withFileTypes: true }).catch(() => []);
   const projects = [];
   for (const e of entries) {
@@ -179,16 +186,17 @@ async function listProjects() {
       const st = await statOrNull(path.join(REAL_DOCS, f));
       if (st && st.mtimeMs > updated) updated = st.mtimeMs;
     }
-    let title = e.name, description = '', version = null, commit = null;
+    let title = e.name, description = '', version = null, commit = null, priv = false;
     const idx = await findIndex(abs);
     if (idx) {
       const src = await fsp.readFile(idx, 'utf8').catch(() => '');
       const { meta, body } = splitFrontmatter(src);
       title = titleOf(src, e.name);
       description = meta.description || firstParagraph(body);
-      version = meta.version || null; commit = meta.commit || null;
+      version = meta.version || null; commit = meta.commit || null; priv = isTrue(meta.private);
     }
-    projects.push({ name: e.name, title, description, pages: files.length, updated, version, commit });
+    if (priv && !signedIn) continue;
+    projects.push({ name: e.name, title, description, pages: files.length, updated, version, commit, private: priv });
   }
   return projects.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
@@ -241,6 +249,16 @@ async function projectMeta(rel) {
   if (!idx) return { commit: null, version: null };
   const { meta } = splitFrontmatter(await fsp.readFile(idx, 'utf8').catch(() => ''));
   return { commit: meta.commit || null, version: meta.version || null };
+}
+
+const isTrue = (v) => /^(true|yes|1)$/i.test(String(v ?? '').trim());
+
+/** Whether a project is private: `private: true` in the frontmatter of its top-level README.md (or index.md). */
+async function isPrivate(project) {
+  const r = await resolveSafe(String(project ?? '').replace(/\\/g, '/').split('/').find(Boolean));
+  const idx = r?.rel && await findIndex(r.abs);
+  if (!idx) return false;
+  return isTrue(splitFrontmatter(await fsp.readFile(idx, 'utf8').catch(() => '')).meta.private);
 }
 
 // ---------- history ----------
@@ -454,13 +472,17 @@ async function getRevisionPage(rel, rev) {
   return renderDoc(hit.rel, hit.src, { rev, mtime: entry.ts ?? null, version: entry.version ?? null, commit: entry.commit ?? null });
 }
 
-async function search(q, project) {
+async function search(q, project, signedIn) {
   q = q.trim().toLowerCase();
   if (!q) return [];
   const base = project ? await resolveSafe(project) : { rel: '', abs: REAL_DOCS };
   if (!base) return [];
   const results = [];
+  const hide = new Map();
   for (const f of flat(await walk(base.abs, base.rel))) {
+    const proj = f.split('/')[0];
+    if (!hide.has(proj)) hide.set(proj, !signedIn && await isPrivate(proj));
+    if (hide.get(proj)) continue;
     const src = await fsp.readFile(path.join(REAL_DOCS, f), 'utf8').catch(() => '');
     const lower = src.toLowerCase();
     const title = titleOf(src, path.basename(f));
@@ -495,6 +517,14 @@ async function atomicWrite(abs, buf) {
   await fsp.rename(tmp, abs);
 }
 
+/** Signed in through OIDC, or holding the API token: may read private projects. */
+const canReadPrivate = (req) => authorized(req) || !!AUTH?.user(req);
+
+/** Answer 404 (not 401, so private project names do not leak) if a private project is out of reach. */
+async function hiddenFrom(req, rel) {
+  return !canReadPrivate(req) && await isPrivate(rel);
+}
+
 // Fail closed: with no API_TOKEN configured, the API is read-only.
 function authorized(req) {
   if (!TOKEN) return false;
@@ -507,7 +537,7 @@ async function handleRaw(req, res, rel, url) {
   const r = await resolveSafe(rel);
   if (!r || !r.rel) return send(res, 400, { error: 'invalid path' });
   if (req.method === 'GET' || req.method === 'HEAD') {
-    if (!isMd(r.abs)) return send(res, 404, { error: 'not found' });
+    if (!isMd(r.abs) || await hiddenFrom(req, r.rel)) return send(res, 404, { error: 'not found' });
     const version = url.searchParams.get('version');
     if (version != null) {
       const entry = saveForVersion(await readLog(r.rel), version);
@@ -568,7 +598,7 @@ function serveStatic(res, rel) {
 }
 
 // ---------- live updates (SSE) ----------
-const clients = new Set();
+const clients = new Map(); // response -> may see private projects
 const pending = new Set();
 let flushTimer = null;
 
@@ -585,10 +615,16 @@ function notify(rel) {
   }
   pending.add(rel);
   clearTimeout(flushTimer);
-  flushTimer = setTimeout(() => {
-    const msg = `data: ${JSON.stringify({ paths: [...pending] })}\n\n`;
+  flushTimer = setTimeout(async () => {
+    const paths = [...pending];
     pending.clear();
-    for (const c of clients) c.write(msg);
+    // Clients that may not read private projects never hear about their files.
+    const priv = new Set();
+    for (const proj of new Set(paths.map((p) => p.split('/')[0]))) if (await isPrivate(proj).catch(() => true)) priv.add(proj);
+    const all = `data: ${JSON.stringify({ paths })}\n\n`;
+    const pub = paths.filter((p) => !priv.has(p.split('/')[0]));
+    const some = `data: ${JSON.stringify({ paths: pub })}\n\n`;
+    for (const [c, full] of clients) if (full) c.write(all); else if (pub.length) c.write(some);
   }, 150);
 }
 
@@ -598,10 +634,10 @@ function sse(req, res) {
     Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
   });
   res.write('retry: 2000\n\n');
-  clients.add(res);
+  clients.set(res, canReadPrivate(req));
   req.on('close', () => clients.delete(res));
 }
-setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000);
+setInterval(() => { for (const c of clients.keys()) c.write(': ping\n\n'); }, 25000);
 
 async function snapshot(absDir, relDir, map) {
   const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
@@ -653,11 +689,24 @@ const server = http.createServer(async (req, res) => {
     const q = (k) => url.searchParams.get(k);
 
     if (p === '/healthz') return send(res, 200, { ok: true });
+    if (p === '/auth/login' || p === '/auth/callback' || p === '/auth/logout') {
+      if (!AUTH) return send(res, 404, { error: 'sign-in is not configured' });
+      if (p === '/auth/login') return await AUTH.login(req, res, q('return'));
+      if (p === '/auth/callback') return await AUTH.callback(req, res, url);
+      return AUTH.logout(req, res);
+    }
     if (p.startsWith('/api/raw/')) return await handleRaw(req, res, p.slice('/api/raw/'.length), url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'method not allowed' });
 
     if (p === '/api/events') return sse(req, res);
-    if (p === '/api/projects') return send(res, 200, await listProjects());
+    if (p === '/api/me') {
+      const u = AUTH?.user(req);
+      return send(res, 200, { signIn: !!AUTH, user: u ? { name: u.name, email: u.email } : null });
+    }
+    if (p === '/api/projects') return send(res, 200, await listProjects(canReadPrivate(req)));
+    if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project'), canReadPrivate(req)));
+    // Every other endpoint reads one project, named by ?project= or the first segment of ?path=.
+    if (p.startsWith('/api/') && await hiddenFrom(req, q('project') || q('path'))) return send(res, 404, { error: 'not found' });
     if (p === '/api/tree') {
       const r = await resolveSafe(q('project'));
       if (!r?.rel) return send(res, 400, { error: 'missing or invalid ?project=' });
@@ -683,12 +732,11 @@ const server = http.createServer(async (req, res) => {
       const v = q('project') && await listVersions(q('project'));
       return v ? send(res, 200, v) : send(res, 400, { error: 'missing or invalid ?project=' });
     }
-    if (p === '/api/search') return send(res, 200, await search(q('q') || '', q('project')));
     if (p.startsWith('/api/')) return send(res, 404, { error: 'unknown endpoint' });
     if (p.startsWith('/files/')) {
       const r = await resolveSafe(p.slice('/files/'.length));
       if (!r) return send(res, 400, { error: 'invalid path' });
-      return allowedFile(r.abs) ? await serveFile(res, r.abs) : send(res, 404, { error: 'not found' });
+      return allowedFile(r.abs) && !await hiddenFrom(req, r.rel) ? await serveFile(res, r.abs) : send(res, 404, { error: 'not found' });
     }
     if (p.startsWith('/static/')) return await serveStatic(res, p.slice('/static/'.length));
     return await serveStatic(res, 'index.html'); // SPA routes: /, /p/..., /search
