@@ -113,7 +113,7 @@ async function showHome() {
   const projects = await api('/api/projects');
   if (state.project || parseRoute().project) return; // navigated away meanwhile
   main.innerHTML = `
-    <h1>Projects</h1>
+    <div class="home-head"><h1>Projects</h1>${state.me.canAdd ? '<button class="primary" id="add-project">+ Add repository</button>' : ''}</div>
     ${projects.length ? `<div class="cards">${projects.map((p) => `
       <a class="card" href="/p/${enc(p.name)}">
         <h3>${esc(p.title)}${p.private ? ' <span class="badge private" title="Only visible when signed in">private</span>' : ''}</h3>
@@ -535,7 +535,59 @@ function connect() {
   es.onmessage = (e) => { try { onChange(JSON.parse(e.data).paths || []); } catch { /* ignore */ } };
 }
 
+// ---------- adding a repository ----------
+function webhookNote(w) {
+  if (w.status === 'created') return '<p class="ok">Added the sync webhook to the GitHub repository.</p>';
+  if (w.status === 'exists') return '<p class="ok">The GitHub repository already has the sync webhook.</p>';
+  return `<p>${w.status === 'failed' ? `Could not add the webhook (${esc(w.error)}). ` : ''}docs-hub syncs it on its timer.
+    To sync on every push, add a webhook to the repository: payload URL <code>${esc(w.url || '<docs-hub URL>/api/sync')}</code>,
+    content type <code>application/json</code>, the API token as its secret, and the <b>Pushes</b> and <b>Repository</b> events.</p>`;
+}
+
+function openAddDialog() {
+  const dlg = document.createElement('dialog');
+  dlg.className = 'add-dialog';
+  dlg.innerHTML = `
+    <form method="dialog">
+      <h2>Add a repository</h2>
+      <label>Repository <input name="repo" required placeholder="owner/name or https://…/repo.git" autocomplete="off"></label>
+      <label>Project name <input name="name" placeholder="from the repository name" autocomplete="off" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"></label>
+      <div class="row">
+        <label>Branch <input name="branch" placeholder="default branch" autocomplete="off"></label>
+        <label>Docs folder <input name="dir" placeholder="docs" autocomplete="off"></label>
+      </div>
+      <div class="result"></div>
+      <div class="actions"><button type="button" value="cancel">Cancel</button> <button class="primary" value="add">Add</button></div>
+    </form>`;
+  document.body.append(dlg);
+  const form = dlg.querySelector('form'), result = dlg.querySelector('.result');
+  const [cancel, add] = dlg.querySelectorAll('.actions button');
+  cancel.onclick = () => dlg.close();
+  dlg.addEventListener('close', () => dlg.remove());
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (add.value === 'open') { dlg.close(); return navigate('/p/' + enc(add.dataset.name)); }
+    const body = Object.fromEntries([...new FormData(form)].filter(([, v]) => v.trim()));
+    add.disabled = true; add.textContent = 'Adding…'; result.className = 'result'; result.textContent = 'Fetching the docs…';
+    try {
+      const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(out.error || r.statusText);
+      result.innerHTML = `<p class="ok">Added <b>${esc(out.name)}</b>: ${out.pages} page${out.pages === 1 ? '' : 's'} from <code>${esc(out.branch)}</code>.</p>${webhookNote(out.webhook)}`;
+      form.querySelectorAll('input').forEach((i) => (i.disabled = true));
+      Object.assign(add, { value: 'open', textContent: 'Open project' });
+      add.dataset.name = out.name;
+      cancel.textContent = 'Close';
+      if (!state.project) showHome();
+    } catch (err) {
+      result.className = 'result error'; result.textContent = err.message;
+    } finally { add.disabled = false; if (add.value !== 'open') add.textContent = 'Add'; }
+  });
+  dlg.showModal();
+}
+
 // ---------- global events ----------
+document.addEventListener('click', (e) => { if (e.target.closest('#add-project')) openAddDialog(); });
 document.addEventListener('click', (e) => {
   const a = e.target.closest('a');
   if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.target) return;

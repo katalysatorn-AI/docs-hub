@@ -36,6 +36,8 @@ Only `app/` is code. Everything else in the repository is configuration, docs or
 4. Rebuild the project's index (`loadIndex()`).
 5. If the head moved, send the changed paths to browsers over server-sent events (`/api/events`), so open pages reload.
 
+`POST /api/projects` (signed-in users) appends to `projects.json` under a lock (write to a temp file, then rename), syncs the new project, and takes it out again if the fetch fails.
+
 Sync runs at start, every `SYNC_INTERVAL_MIN` minutes, and on `POST /api/sync` (API token or a signed GitHub webhook).
 
 ## Git access
