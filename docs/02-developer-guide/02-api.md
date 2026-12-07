@@ -16,7 +16,8 @@ All endpoints answer JSON unless noted. Private projects answer `404 Not found` 
 | `GET` | `/api/versions?project=NAME` | Releases with doc changes, newest first |
 | `GET` | `/api/page?path=<project>/<path>&version=1.0.0` | A page as it was in a release |
 | `GET` | `/api/raw/<project>/<path>.md?version=1.0.0` | Raw markdown of a page in a release |
-| `GET` | `/api/me` | Whether sign-in is configured, and the signed-in user |
+| `GET` | `/api/me` | Whether sign-in is configured, the signed-in user, and whether they may add projects (`canAdd`) |
+| `POST` | `/api/projects` | Add a repository: JSON `{ "repo": "owner/name" or an https URL, "name"?, "branch"?, "dir"?, "github"? }`. Needs sign-in or `Authorization: Bearer <API_TOKEN>`. Fetches it before answering `201`; `409` if the name or repository+folder is taken, `502` if it cannot be fetched (nothing is kept). The answer's `webhook.status` is `created`, `exists`, `failed` or `manual` |
 | `POST` | `/api/sync[?project=NAME]` | Fetch the repositories now. Needs `Authorization: Bearer <API_TOKEN>` or a GitHub webhook signed with it |
 
 Also served:

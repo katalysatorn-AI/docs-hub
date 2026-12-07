@@ -20,6 +20,9 @@ const TOKEN = process.env.API_TOKEN || '';
 const GIT_TOKEN = process.env.GIT_TOKEN || '';
 const GIT_TOKEN_HOST = process.env.GIT_TOKEN_HOST || 'github.com';
 const GITHUB_API = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+// Optional GitHub token allowed to manage repo webhooks: adding a project then also adds its sync webhook.
+const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || '';
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 const SYNC_MIN = process.env.SYNC_INTERVAL_MIN === undefined ? 15 : Number(process.env.SYNC_INTERVAL_MIN);
 const MAX_BODY = 1024 * 1024;
 const PUBLIC = path.join(import.meta.dirname, 'public');
@@ -367,6 +370,114 @@ async function syncAll(names) {
     console.error(`sync ${p.name}:`, (e.stderr || e.message).trim());
     return { project: p.name, error: 'sync failed' };
   })));
+}
+
+// ---------- adding projects ----------
+let configLock = Promise.resolve();
+/** Change projects.json under a lock, keeping its shape (a list or { projects: [...] }) and other keys. */
+function editConfig(change) {
+  const run = configLock.then(async () => {
+    let raw;
+    try { raw = JSON.parse(await fsp.readFile(CONFIG, 'utf8')); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      raw = { projects: [] };
+    }
+    const list = Array.isArray(raw) ? raw : (raw.projects ??= []);
+    if (!Array.isArray(list)) throw new Error('projects.json: expected a list of projects');
+    const out = change(list);
+    const tmp = `${CONFIG}.${process.pid}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(raw, null, 2) + '\n');
+    await fsp.rename(tmp, CONFIG);
+    return out;
+  });
+  configLock = run.catch(() => {});
+  return run;
+}
+
+/** "owner/name" or an http(s) clone URL -> clone URL; anything else (paths, ssh, file://) -> null. */
+function cloneUrl(input) {
+  const s = String(input ?? '').trim();
+  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return `https://github.com/${s.replace(/\.git$/, '')}.git`;
+  try {
+    const u = new URL(s);
+    if ((u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password && u.pathname.length > 1) return u.href;
+  } catch { /* not a URL */ }
+  return null;
+}
+
+/** The default branch the remote's HEAD points at, or null. */
+async function remoteDefaultBranch(repo) {
+  try {
+    const out = await git(null, [...authArgs(repo), 'ls-remote', '--symref', repo, 'HEAD']);
+    return /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(out)?.[1] ?? null;
+  } catch { return null; }
+}
+
+/** Add the sync webhook to the project's GitHub repo, if WEBHOOK_TOKEN allows it. Never fails the add. */
+async function addWebhook(slug) {
+  const url = PUBLIC_URL ? `${PUBLIC_URL}/api/sync` : null;
+  if (!slug || !url || !TOKEN || !WEBHOOK_TOKEN) return { status: 'manual', url };
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'docs-hub', Authorization: `Bearer ${WEBHOOK_TOKEN}` };
+  const opts = { headers, signal: AbortSignal.timeout(10000) };
+  try {
+    const list = await fetch(`${GITHUB_API}/repos/${slug}/hooks`, opts);
+    if (list.ok && (await list.json()).some((h) => h.config?.url === url)) return { status: 'exists', url };
+    const r = await fetch(`${GITHUB_API}/repos/${slug}/hooks`, {
+      ...opts, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'web', active: true, events: ['push', 'repository'],
+        config: { url, content_type: 'json', secret: TOKEN, insecure_ssl: '0' } }),
+    });
+    if (r.ok) return { status: 'created', url };
+    console.error(`webhook ${slug}: GitHub answered ${r.status}`);
+    return { status: 'failed', url, error: `GitHub answered ${r.status}` };
+  } catch (e) {
+    console.error(`webhook ${slug}:`, e.message);
+    return { status: 'failed', url, error: 'GitHub did not answer' };
+  }
+}
+
+/** POST /api/projects { repo, name?, branch?, dir?, github? }: signed-in users and API token holders add a repo. */
+async function handleAddProject(req, res) {
+  if (!canReadPrivate(req)) return send(res, 401, { error: 'sign in to add projects' });
+  // JSON only: a cross-site form cannot send it without a CORS preflight, which this server never answers.
+  if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'send application/json' });
+  let b;
+  try { b = JSON.parse((await readBody(req)).toString('utf8')); } catch { return send(res, 400, { error: 'invalid JSON' }); }
+  if (!b || typeof b !== 'object') return send(res, 400, { error: 'invalid JSON' });
+  const repo = cloneUrl(b.repo);
+  if (!repo) return send(res, 400, { error: 'repo: give owner/name or an https:// clone URL' });
+  const base = repo.replace(/\/+$/, '').split('/').pop().replace(/\.git$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  const name = String(b.name || '').trim() || base;
+  if (!NAME_RE.test(name)) return send(res, 400, { error: 'name: letters, digits, ".", "_" and "-" only' });
+  const dir = String(b.dir || '').trim().replace(/^\/+|\/+$/g, '') || 'docs';
+  if (dir.split('/').some((s) => s === '..' || s === '.' || !s)) return send(res, 400, { error: 'dir: a folder in the repository' });
+  let branch = String(b.branch || '').trim();
+  if (branch && (branch.startsWith('-') || /[\s~^:?*[\\]|\.\.|@\{/.test(branch))) return send(res, 400, { error: 'branch: not a valid branch name' });
+  branch ||= await remoteDefaultBranch(repo) || 'main';
+  const github = b.github ? String(b.github).trim() : '';
+  if (github && !/^[\w.-]+\/[\w.-]+$/.test(github)) return send(res, 400, { error: 'github: owner/name' });
+
+  const same = (r) => String(r || '').replace(/(\.git)?\/*$/i, '').toLowerCase() === repo.replace(/(\.git)?\/*$/i, '').toLowerCase();
+  const clash = await editConfig((list) => {
+    if (list.some((e) => e.name === name)) return { error: `a project named "${name}" exists already` };
+    const dup = list.find((e) => same(e.repo) && String(e.dir ?? 'docs').replace(/^\/+|\/+$/g, '') === dir);
+    if (dup) return { error: `this repository is already served as "${dup.name}"` };
+    list.push({ name, repo, ...(branch !== 'main' && { branch }), ...(dir !== 'docs' && { dir }), ...(github && { github }) });
+    return null;
+  });
+  if (clash) return send(res, 409, clash);
+
+  const [result] = await syncAll([name]);
+  if (!result || result.error) {
+    await editConfig((list) => { const i = list.findIndex((e) => e.name === name); if (i >= 0) list.splice(i, 1); });
+    await loadConfig();
+    await fsp.rm(path.join(REPOS, `${name}.git`), { recursive: true, force: true });
+    return send(res, 502, { error: `could not fetch branch "${branch}" of that repository: check the URL, and that docs-hub can read it` });
+  }
+  const p = projects.get(name);
+  const webhook = await addWebhook(p.github);
+  console.log(`added project ${name} (${repo}), webhook ${webhook.status}`);
+  return send(res, 201, { name, repo, branch, dir, pages: pageCount(p), commit: p.head, private: isPrivate(p), webhook });
 }
 
 // ---------- pages ----------
@@ -748,13 +859,14 @@ const server = http.createServer(async (req, res) => {
       return AUTH.logout(req, res);
     }
     if (p === '/api/sync') return await handleSync(req, res, url);
+    if (p === '/api/projects' && req.method === 'POST') return await handleAddProject(req, res);
     if (p.startsWith('/api/raw/')) return await handleRaw(req, res, p.slice('/api/raw/'.length), url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'method not allowed' });
 
     if (p === '/api/events') return sse(req, res);
     if (p === '/api/me') {
       const u = AUTH?.user(req);
-      return send(res, 200, { signIn: !!AUTH, user: u ? { name: u.name, email: u.email } : null });
+      return send(res, 200, { signIn: !!AUTH, user: u ? { name: u.name, email: u.email } : null, canAdd: canReadPrivate(req) });
     }
     if (p === '/api/projects') return send(res, 200, listProjects(canReadPrivate(req)));
     if (p === '/api/search') return send(res, 200, search(q('q') || '', q('project'), canReadPrivate(req)));

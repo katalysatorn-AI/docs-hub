@@ -122,7 +122,7 @@ test('signed out: private projects are hidden everywhere', async () => {
   assert.deepEqual(await (await get('/api/search?q=zebrafish')).json(), []);
   assert.deepEqual(await (await get('/api/search?q=zebrafish&project=priv')).json(), []);
   assert.equal((await get('/api/page?path=pub')).status, 200);
-  assert.deepEqual(await (await get('/api/me')).json(), { signIn: true, user: null });
+  assert.deepEqual(await (await get('/api/me')).json(), { signIn: true, user: null, canAdd: false });
 });
 
 test('the API token reads private projects', async () => {

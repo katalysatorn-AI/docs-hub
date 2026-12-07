@@ -26,6 +26,8 @@ services:
       # Read-only token for private repos; sent only to GIT_TOKEN_HOST, never stored in the clones.
       - GIT_TOKEN=${GIT_TOKEN:-}
       - GIT_TOKEN_HOST=${GIT_TOKEN_HOST:-github.com}
+      # Optional GitHub token with Webhooks read/write: adding a repo from the web page then adds its sync webhook too.
+      - WEBHOOK_TOKEN=${WEBHOOK_TOKEN:-}
       # Fetch every repo this often, as a fallback for missed sync calls. 0 = only at start and on /api/sync.
       - SYNC_INTERVAL_MIN=${SYNC_INTERVAL_MIN:-15}
       # Sign-in with OpenID Connect, so readers can see private projects.

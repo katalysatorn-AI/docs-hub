@@ -1,5 +1,19 @@
 # Adding projects
 
+## From the web page
+
+Signed-in users (and API token holders) see **+ Add repository** on the home page. Give:
+
+- **Repository**: `owner/name` for GitHub, or any `https://` clone URL.
+- **Project name** (optional): defaults to the repository name.
+- **Branch** (optional): defaults to the repository's default branch.
+- **Docs folder** (optional): defaults to `docs`.
+
+docs-hub fetches the repository right away and adds it to `projects.json`. If it cannot fetch it, nothing is added.
+With `WEBHOOK_TOKEN` set, it also adds the sync webhook to the GitHub repository (see [Keeping docs in sync](#keeping-docs-in-sync)); otherwise the dialog says how to add it by hand.
+
+## In projects.json
+
 List the project in `projects.json` in the data folder (mounted at `/data` in the container):
 
 ```json
