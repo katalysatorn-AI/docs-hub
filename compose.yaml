@@ -5,6 +5,10 @@ services:
     # `docker compose pull && docker compose up -d` updates; `up -d --build` builds locally instead.
     image: ghcr.io/katalysatorn/docs-hub:latest
     container_name: docs-hub
+    # Opt-in label for a label-based auto-updater (DOCS_AUTOUPDATE=false to turn it off,
+    # e.g. for a local --build, which the updater would otherwise replace with the published image).
+    labels:
+      autoupdate.enable: "${DOCS_AUTOUPDATE:-true}"
     restart: unless-stopped
     # Run as the host user so the clones in ./data stay owned by it.
     user: "1000:1000"

@@ -27,15 +27,9 @@ docker compose logs -f                        # logs
 
 ### Auto-update
 
-`scripts/auto-update.sh` pulls the image and recreates the container only when the image changed.
-Cron runs it every 2 minutes on this host, so a push to `main` is live a few minutes after the build finishes:
-
-```cron
-*/2 * * * * /opt/stacks/docs/scripts/auto-update.sh >/dev/null 2>&1
-```
-
-Updates and pull failures are logged to `~/.local/state/docs-hub-update.log`.
-A local `--build` is replaced by the published image at the next run; to keep it, comment out the cron line.
+The container is labelled `autoupdate.enable=true`, for a label-based updater that pulls the image tag every few minutes and recreates the container when it changed.
+So a push to `main` is live a few minutes after the build finishes.
+Set `DOCS_AUTOUPDATE=false` in `.env` to turn that off, for example for a local `--build`, which the updater would otherwise replace with the published image.
 
 Without the compose file:
 
