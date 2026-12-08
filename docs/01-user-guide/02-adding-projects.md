@@ -33,10 +33,26 @@ List the project in `projects.json` in the data folder (mounted at `/data` in th
 | `dir` | `docs` | Folder in the repository that holds the docs |
 | `private` | *(follow GitHub)* | `true` hides the project from readers who are not signed in, `false` shows it. Left out, it follows the GitHub repo. See [Private projects](04-private-projects.md) |
 | `github` | from `repo` | `owner/name` of the GitHub repo whose visibility the project follows, if `repo` is not a `github.com` URL |
+| `token` | *(`GIT_TOKEN`)* | Name of the token to fetch this project with: `"token": "work"` uses the `GIT_TOKEN_WORK` environment variable. See [Several tokens](#several-tokens) |
+| `madeBy` | *(none)* | Shows a **Made by …** badge on the home page, e.g. `"madeBy": "Claude"` for a project built by an AI assistant. Up to 60 characters |
 
 docs-hub rereads `projects.json` on every sync, so a new project appears at the next sync without a restart.
 For private GitHub repositories, set `GIT_TOKEN` to a fine-grained token with read-only **Contents** access to them.
 The token is sent only to `github.com` (see `GIT_TOKEN_HOST`) and is never stored in the clones.
+
+### Several tokens
+
+A fine-grained GitHub token reaches the repositories of one owner only. To serve private repositories of several owners
+(say your own account and an organization), give each owner its own token:
+
+1. Set one environment variable per token: `GIT_TOKEN_<NAME>`, e.g. `GIT_TOKEN_WORK=github_pat_...`.
+   With Docker Compose, add it to the service's `environment` too: `- GIT_TOKEN_WORK=${GIT_TOKEN_WORK:-}`.
+2. Name the token in each project that needs it: `"token": "work"`. Names may hold letters, digits, `_` and `-`;
+   `"my-org"` reads `GIT_TOKEN_MY_ORG`.
+
+Projects without `token` keep using `GIT_TOKEN`. The named token is used both to fetch the repository and to ask GitHub
+whether it is private. If the variable is not set, docs-hub logs a warning and fetches without a token.
+The **+ Add repository** API takes the same `token` and `madeBy` fields.
 
 ## Keeping docs in sync
 

@@ -116,7 +116,7 @@ async function showHome() {
     <div class="home-head"><h1>Projects</h1>${state.me.canAdd ? '<button class="primary" id="add-project">+ Add repository</button>' : ''}</div>
     ${projects.length ? `<div class="cards">${projects.map((p) => `
       <a class="card" href="/p/${enc(p.name)}">
-        <h3>${esc(p.title)}${p.private ? ' <span class="badge private" title="Only visible when signed in">private</span>' : ''}</h3>
+        <h3>${esc(p.title)}${p.private ? ' <span class="badge private" title="Only visible when signed in">private</span>' : ''}${p.madeBy ? ` <span class="badge made-by">Made by ${esc(p.madeBy)}</span>` : ''}</h3>
         ${p.title !== p.name ? `<code>${esc(p.name)}</code>` : ''}
         <p>${esc(p.description)}</p>
         <small>${p.version ? `${esc(vLabel(p.version))} · ` : ''}${p.pages} page${p.pages === 1 ? '' : 's'} · updated ${ago(p.updated)}</small>
