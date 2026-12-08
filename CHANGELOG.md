@@ -2,6 +2,12 @@
 
 All notable changes to docs-hub, one section per release. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.3.0 (2026-12-09)
+
+### Added
+- Several git tokens: a project can name its own token with `"token": "<name>"` in `projects.json`, read from `GIT_TOKEN_<NAME>`. This serves private repositories of more than one GitHub owner. Projects without it keep using `GIT_TOKEN`.
+- A **Made by …** badge on the home page for projects with `"madeBy"` in `projects.json`, e.g. `"madeBy": "Claude"`. The project list API returns it as `madeBy`.
+
 ## 2.2.2 (2026-12-09)
 
 ### Changed

@@ -16,10 +16,12 @@ const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTE
 
 // Fake GitHub: o/pub is public, o/priv is private, o/down errors, anything else is 404.
 const seenAuth = [];
-const visibility = { 'o/pub': false, 'o/priv': true, 'o/forced': true };
+const authBySlug = {};
+const visibility = { 'o/pub': false, 'o/priv': true, 'o/forced': true, 'ai/named': false };
 const api = http.createServer((req, res) => {
   seenAuth.push(req.headers.authorization);
   const slug = req.url.replace(/^\/repos\//, '');
+  authBySlug[slug] = req.headers.authorization;
   if (slug === 'o/down') { res.writeHead(500); return res.end(); }
   if (!(slug in visibility)) { res.writeHead(404); return res.end('{}'); }
   res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -52,16 +54,17 @@ before(async () => {
     { name: 'down', repo: repo('down'), github: 'o/down' },
     { name: 'forced', repo: repo('forced'), github: 'o/forced', private: false },
     { name: 'local', repo: repo('local') },
+    { name: 'named', repo: repo('named'), github: 'ai/named', token: 'ai-org', madeBy: 'Claude' },
   ] }));
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
   server = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'server.js')], {
-    env: { ...env, DATA_DIR: data, PORT: String(port), API_TOKEN: TOKEN, GIT_TOKEN, SYNC_INTERVAL_MIN: '0', GITHUB_API_URL: `http://127.0.0.1:${apiPort}` },
+    env: { ...env, DATA_DIR: data, PORT: String(port), API_TOKEN: TOKEN, GIT_TOKEN, GIT_TOKEN_AI_ORG: 'ai-read-token', SYNC_INTERVAL_MIN: '0', GITHUB_API_URL: `http://127.0.0.1:${apiPort}` },
     stdio: 'ignore',
   });
   for (let i = 0; i < 100; i++) {
     const all = await fetch(`${base}/api/projects`, { headers: { Authorization: `Bearer ${TOKEN}` } }).then((r) => r.json(), () => []);
-    if (all.length === 6) return;
+    if (all.length === 7) return;
     await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error('server did not come up');
@@ -77,7 +80,7 @@ const publicNames = async () => (await (await fetch(`${base}/api/projects`)).jso
 
 test('projects follow their GitHub repo; unknown visibility fails closed', async () => {
   // gone (404) and down (error) stay private; forced is public by config; local has no GitHub repo.
-  assert.deepEqual(await publicNames(), ['forced', 'local', 'pub']);
+  assert.deepEqual(await publicNames(), ['forced', 'local', 'named', 'pub']);
   assert.equal((await fetch(`${base}/api/page?path=priv`)).status, 404);
   assert.ok(seenAuth.includes(`Bearer ${GIT_TOKEN}`), 'GIT_TOKEN is used for the visibility check');
 });
@@ -90,10 +93,10 @@ test('a signed webhook applies a visibility change right away', async () => {
   };
   visibility['o/pub'] = true; // the API agrees, so the sync's own check keeps it private
   assert.equal((await hook('O/Pub', true)).status, 200);
-  assert.deepEqual(await publicNames(), ['forced', 'local']);
+  assert.deepEqual(await publicNames(), ['forced', 'local', 'named']);
   visibility['o/pub'] = false;
   assert.equal((await hook('o/pub', false)).status, 200);
-  assert.deepEqual(await publicNames(), ['forced', 'local', 'pub']);
+  assert.deepEqual(await publicNames(), ['forced', 'local', 'named', 'pub']);
 });
 
 test('an unsigned webhook cannot change visibility', async () => {
@@ -101,4 +104,12 @@ test('an unsigned webhook cannot change visibility', async () => {
   const r = await fetch(`${base}/api/sync`, { method: 'POST', body: payload, headers: { 'X-GitHub-Event': 'repository' } });
   assert.equal(r.status, 401);
   assert.ok(!(await publicNames()).includes('priv'));
+});
+
+test('a project with "token" uses its own named token, and shows who made it', async () => {
+  assert.equal(authBySlug['ai/named'], 'Bearer ai-read-token');
+  assert.equal(authBySlug['o/pub'], `Bearer ${GIT_TOKEN}`);
+  const all = await (await fetch(`${base}/api/projects`)).json();
+  assert.equal(all.find((p) => p.name === 'named').madeBy, 'Claude');
+  assert.equal(all.find((p) => p.name === 'pub').madeBy, null);
 });

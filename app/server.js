@@ -19,6 +19,16 @@ const PORT = Number(process.env.PORT) || 3000;
 const TOKEN = process.env.API_TOKEN || '';
 const GIT_TOKEN = process.env.GIT_TOKEN || '';
 const GIT_TOKEN_HOST = process.env.GIT_TOKEN_HOST || 'github.com';
+const TOKEN_NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
+
+/**
+ * The git token for a project: `"token": "<name>"` in projects.json picks the env var
+ * GIT_TOKEN_<NAME> (upper case, "-" as "_"); without it, GIT_TOKEN. Unknown names get no token.
+ */
+function tokenFor(name) {
+  if (!name) return GIT_TOKEN;
+  return process.env[`GIT_TOKEN_${name.toUpperCase().replace(/-/g, '_')}`] || '';
+}
 const GITHUB_API = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 // Optional GitHub token allowed to manage repo webhooks: adding a project then also adds its sync webhook.
 const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN || '';
@@ -179,12 +189,12 @@ function git(gitDir, args, { buffer = false, input } = {}) {
 }
 
 /** Auth for fetching private repos: an HTTP header sent only to GIT_TOKEN_HOST, never stored in the clone. */
-function authArgs(url) {
-  if (!GIT_TOKEN) return [];
+function authArgs(url, token = GIT_TOKEN) {
+  if (!token) return [];
   let host;
   try { host = new URL(url).host; } catch { return []; }
   if (host !== GIT_TOKEN_HOST) return [];
-  const basic = Buffer.from(`x-access-token:${GIT_TOKEN}`).toString('base64');
+  const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
   return ['-c', `http.https://${host}/.extraHeader=Authorization: Basic ${basic}`];
 }
 
@@ -245,9 +255,14 @@ async function readConfig() {
       console.error('projects.json: skipping invalid entry', JSON.stringify(e.name ?? null));
       continue;
     }
+    if (typeof e.token === 'string' && TOKEN_NAME_RE.test(e.token) && !tokenFor(e.token)) {
+      console.error(`projects.json: ${e.name}: no GIT_TOKEN_${e.token.toUpperCase().replace(/-/g, '_')} set, fetching without a token`);
+    }
     out.push({
       name: e.name, repo: e.repo, branch: String(e.branch || 'main'), dir,
       private: typeof e.private === 'boolean' ? e.private : null, // null: follow the GitHub repo's visibility
+      token: typeof e.token === 'string' && TOKEN_NAME_RE.test(e.token) ? e.token : null,
+      madeBy: typeof e.madeBy === 'string' && e.madeBy.trim() ? e.madeBy.trim().slice(0, 60) : null,
       github: (typeof e.github === 'string' && /^[\w.-]+\/[\w.-]+$/.test(e.github) ? e.github : githubSlug(e.repo))?.toLowerCase() ?? null,
     });
   }
@@ -266,8 +281,8 @@ async function loadConfig() {
   for (const c of list) {
     const cur = projects.get(c.name);
     if (cur && cur.repo === c.repo && cur.branch === c.branch && cur.dir === c.dir) {
-      if (cur.github !== c.github) cur.repoPrivate = null;
-      Object.assign(cur, { private: c.private, github: c.github });
+      if (cur.github !== c.github || cur.token !== c.token) cur.repoPrivate = null;
+      Object.assign(cur, { private: c.private, github: c.github, token: c.token, madeBy: c.madeBy });
       continue;
     }
     const p = { ...c, gitDir: path.join(REPOS, `${c.name}.git`), head: null, files: new Map(), md: new Map(),
@@ -341,12 +356,12 @@ function syncProject(p) {
     if (!await fsp.stat(path.join(p.gitDir, 'HEAD')).catch(() => null)) {
       // clone (not init) so the clone gets the repo's object format (SHA-1 or SHA-256).
       await fsp.rm(p.gitDir, { recursive: true, force: true });
-      await git(null, [...authArgs(p.repo), 'clone', '--quiet', '--bare', '--no-tags', '--single-branch', '--branch', p.branch, p.repo, p.gitDir]);
+      await git(null, [...authArgs(p.repo, tokenFor(p.token)), 'clone', '--quiet', '--bare', '--no-tags', '--single-branch', '--branch', p.branch, p.repo, p.gitDir]);
     }
     await fetchVisibility(p);
     const before = p.head;
     const oldFiles = p.files;
-    await git(p.gitDir, [...authArgs(p.repo), 'fetch', '--quiet', '--prune', '--no-tags', '--force', p.repo,
+    await git(p.gitDir, [...authArgs(p.repo, tokenFor(p.token)), 'fetch', '--quiet', '--prune', '--no-tags', '--force', p.repo,
       `+refs/heads/${p.branch}:refs/heads/${p.branch}`, '+refs/tags/*:refs/tags/*']);
     await loadIndex(p);
     if (before !== p.head) {
@@ -406,9 +421,9 @@ function cloneUrl(input) {
 }
 
 /** The default branch the remote's HEAD points at, or null. */
-async function remoteDefaultBranch(repo) {
+async function remoteDefaultBranch(repo, token) {
   try {
-    const out = await git(null, [...authArgs(repo), 'ls-remote', '--symref', repo, 'HEAD']);
+    const out = await git(null, [...authArgs(repo, token), 'ls-remote', '--symref', repo, 'HEAD']);
     return /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(out)?.[1] ?? null;
   } catch { return null; }
 }
@@ -453,7 +468,10 @@ async function handleAddProject(req, res) {
   if (dir.split('/').some((s) => s === '..' || s === '.' || !s)) return send(res, 400, { error: 'dir: a folder in the repository' });
   let branch = String(b.branch || '').trim();
   if (branch && (branch.startsWith('-') || /[\s~^:?*[\\]|\.\.|@\{/.test(branch))) return send(res, 400, { error: 'branch: not a valid branch name' });
-  branch ||= await remoteDefaultBranch(repo) || 'main';
+  const token = b.token ? String(b.token).trim() : '';
+  if (token && !TOKEN_NAME_RE.test(token)) return send(res, 400, { error: 'token: a token name (letters, digits, "_" and "-")' });
+  const madeBy = b.madeBy ? String(b.madeBy).trim().slice(0, 60) : '';
+  branch ||= await remoteDefaultBranch(repo, tokenFor(token || null)) || 'main';
   const github = b.github ? String(b.github).trim() : '';
   if (github && !/^[\w.-]+\/[\w.-]+$/.test(github)) return send(res, 400, { error: 'github: owner/name' });
 
@@ -462,7 +480,7 @@ async function handleAddProject(req, res) {
     if (list.some((e) => e.name === name)) return { error: `a project named "${name}" exists already` };
     const dup = list.find((e) => same(e.repo) && String(e.dir ?? 'docs').replace(/^\/+|\/+$/g, '') === dir);
     if (dup) return { error: `this repository is already served as "${dup.name}"` };
-    list.push({ name, repo, ...(branch !== 'main' && { branch }), ...(dir !== 'docs' && { dir }), ...(github && { github }) });
+    list.push({ name, repo, ...(branch !== 'main' && { branch }), ...(dir !== 'docs' && { dir }), ...(github && { github }), ...(token && { token }), ...(madeBy && { madeBy }) });
     return null;
   });
   if (clash) return send(res, 409, clash);
@@ -477,7 +495,7 @@ async function handleAddProject(req, res) {
   const p = projects.get(name);
   const webhook = await addWebhook(p.github);
   console.log(`added project ${name} (${repo}), webhook ${webhook.status}`);
-  return send(res, 201, { name, repo, branch, dir, pages: pageCount(p), commit: p.head, private: isPrivate(p), webhook });
+  return send(res, 201, { name, repo, branch, dir, ...(token && { token }), ...(madeBy && { madeBy }), pages: pageCount(p), commit: p.head, private: isPrivate(p), webhook });
 }
 
 // ---------- pages ----------
@@ -555,7 +573,8 @@ function isPrivate(p) {
 async function fetchVisibility(p) {
   if (!p.github) return;
   const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'docs-hub' };
-  if (GIT_TOKEN && GIT_TOKEN_HOST === 'github.com') headers.Authorization = `Bearer ${GIT_TOKEN}`;
+  const token = tokenFor(p.token);
+  if (token && GIT_TOKEN_HOST === 'github.com') headers.Authorization = `Bearer ${token}`;
   try {
     const r = await fetch(`${GITHUB_API}/repos/${p.github}`, { headers, signal: AbortSignal.timeout(10000) });
     if (r.ok) p.repoPrivate = (await r.json()).private !== false;
@@ -573,7 +592,7 @@ function listProjects(signedIn) {
     const { meta, body } = splitFrontmatter(src);
     return {
       name: p.name, title: idx ? titleOf(src, p.name) : p.name, description: meta.description || firstParagraph(body),
-      pages: pageCount(p), updated: p.updated, version: p.version, commit: p.head, private: isPrivate(p),
+      pages: pageCount(p), updated: p.updated, version: p.version, commit: p.head, private: isPrivate(p), madeBy: p.madeBy ?? null,
     };
   }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
