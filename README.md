@@ -11,7 +11,7 @@ Self-hosted markdown documentation server for multiple projects. Each project ke
 ## Image
 
 Every push to `main` that changes `app/` builds and publishes a multi-arch image (amd64, arm64) to
-`ghcr.io/katalysatorn/docs-hub`. The workflow is `.github/workflows/docker.yml`.
+`ghcr.io/katalysatorn-ai/docs-hub`. The workflow is `.github/workflows/docker.yml`.
 
 | Tag | Points to |
 |---|---|
@@ -34,7 +34,7 @@ Set `DOCS_AUTOUPDATE=false` in `.env` to turn that off, for example for a local 
 Without the compose file:
 
 ```bash
-docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghcr.io/katalysatorn/docs-hub:latest
+docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghcr.io/katalysatorn-ai/docs-hub:latest
 ```
 
 Options (set in `.env`):

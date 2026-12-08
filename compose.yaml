@@ -3,7 +3,7 @@ services:
     build: ./app
     # Published by .github/workflows/docker.yml on every change to app/.
     # `docker compose pull && docker compose up -d` updates; `up -d --build` builds locally instead.
-    image: ghcr.io/katalysatorn/docs-hub:latest
+    image: ghcr.io/katalysatorn-ai/docs-hub:latest
     container_name: docs-hub
     # Opt-in label for a label-based auto-updater (DOCS_AUTOUPDATE=false to turn it off,
     # e.g. for a local --build, which the updater would otherwise replace with the published image).
