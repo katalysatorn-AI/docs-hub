@@ -11,7 +11,7 @@ docs-hub runs as one Docker container. It listens on port `3000` inside the cont
    ```yaml
    services:
      docs:
-       image: ghcr.io/katalysatorn/docs-hub:latest
+       image: ghcr.io/katalysatorn-ai/docs-hub:latest
        restart: unless-stopped
        user: 1000:1000          # a host user that owns ./data
        read_only: true
@@ -35,7 +35,7 @@ docs-hub runs as one Docker container. It listens on port `3000` inside the cont
 Without Compose:
 
 ```bash
-docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghcr.io/katalysatorn/docs-hub:latest
+docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghcr.io/katalysatorn-ai/docs-hub:latest
 ```
 
 ## Configuration
@@ -55,7 +55,7 @@ docker run -d -p 3200:3000 -v ./data:/data -e API_TOKEN=... -e GIT_TOKEN=... ghc
 
 ## Image tags
 
-Images are published to `ghcr.io/katalysatorn/docs-hub` for amd64 and arm64.
+Images are published to `ghcr.io/katalysatorn-ai/docs-hub` for amd64 and arm64.
 
 | Tag | Points to |
 |---|---|

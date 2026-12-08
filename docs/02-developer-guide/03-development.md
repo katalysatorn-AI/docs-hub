@@ -21,7 +21,7 @@ The tests create local git repositories in a temporary folder and run the server
 
 ## Image
 
-Every push to `main` that changes `app/` builds and publishes a multi-arch image (amd64, arm64) to `ghcr.io/katalysatorn/docs-hub` (`.github/workflows/docker.yml`): `latest`, `sha-<short>`, and `X.Y.Z` / `X.Y` for release tags.
+Every push to `main` that changes `app/` builds and publishes a multi-arch image (amd64, arm64) to `ghcr.io/katalysatorn-ai/docs-hub` (`.github/workflows/docker.yml`): `latest`, `sha-<short>`, and `X.Y.Z` / `X.Y` for release tags.
 
 ## Releases
 

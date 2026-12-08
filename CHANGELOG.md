@@ -2,6 +2,16 @@
 
 All notable changes to docs-hub, one section per release. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.2.2 (2026-12-09)
+
+### Changed
+- The project moved to the `katalysatorn-AI` GitHub organization. Links and git remotes now point to `github.com/katalysatorn-AI/docs-hub`; the old URLs redirect. Images are now published as `ghcr.io/katalysatorn-ai/docs-hub`; switch your compose file to the new name. The old `ghcr.io/katalysatorn/docs-hub` images stay available but get no new releases.
+
+## 2.2.1 (2026-12-07)
+
+### Changed
+- The container updates itself through the `autoupdate.enable=true` label instead of a cron script (#12).
+
 ## 2.2.0 (2026-12-07)
 
 ### Added
