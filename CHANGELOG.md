@@ -2,6 +2,11 @@
 
 All notable changes to docs-hub, one section per release. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.3.1 (2026-12-30)
+
+### Fixed
+- Syncing no longer stops working after a while. Finished git processes piled up until the container reached its process limit (#17).
+
 ## 2.3.0 (2026-12-09)
 
 ### Added
